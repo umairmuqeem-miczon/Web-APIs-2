@@ -1,0 +1,18 @@
+*.pyc
+*.pyo
+*.pyd
+__pycache__/
+db.sqlite3
+.env
+secrets.env
+venv/
+*.log
+.python-version
+staticfiles
+celerybeat-schedule
+db.sqlite3
+postman
+
+# Service-account files stay on the machine that uses them
+secrets/*
+!secrets/.gitkeep

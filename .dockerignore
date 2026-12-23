@@ -1,0 +1,38 @@
+# Keep the Docker build context small. Nothing here is needed inside the image:
+# at runtime the compose file bind-mounts ./:/code (so the host's copy is used),
+# and real user media is served from DO Spaces / the CDN, not from the container.
+
+# Version control
+.git
+.gitignore
+
+# The big one: runtime media & uploads (the ~2.4 GB of wallpapers/gifs that was
+# bloating `COPY . .` and filling the disk). Served from DO Spaces, bind-mounted at runtime.
+media/
+
+# Collected/generated static (regenerated; also bind-mounted at runtime)
+staticfiles/
+
+# Python bytecode / caches
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+
+# Virtualenvs
+.venv/
+venv/
+env/
+
+# Local env copy & databases & logs (image gets config from compose env_file at runtime)
+.env
+*.sqlite3
+db.sqlite3
+*.log
+
+# Tooling / editor / node
+.claude/
+node_modules/
+.vscode/
+.idea/

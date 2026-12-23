@@ -1,0 +1,159 @@
+name: web-apis2
+
+services:
+  # ─── HTTP + WebSockets ────────────────────────────────────────────
+  # Restored to the original uvicorn command — no gunicorn supervisor,
+  # no per-request timeout. This is the right shape for endpoints that
+  # legitimately run for minutes (OpenAI image gen, Kling video calls,
+  # SSE streams) and for WebSocket consumers held open for the life of
+  # the client session. Migrations run here on boot.
+  django:
+    image: web-apis2-django
+    build:
+      context: .
+      args:
+        SECRET_KEY: ${SECRET_KEY}
+    env_file: &env-files
+      - .env
+      # Server-only secrets (SECRET_STORE_KEYS, DEPLOYMENT_PUSH_SECRET, real SECRET_KEY,
+      # provider keys) — kept in a git-ignored secrets.env on the server, NEVER in the
+      # repo. `required: false` means startup won't fail before it exists; when present
+      # its values override anything of the same name from .env (later file wins).
+      - path: secrets.env
+        required: false
+    environment:
+      # Pin worker count instead of auto-sizing to nproc*2+1. Each worker can
+      # hold a persistent Postgres connection, so uncapped auto-sizing exhausts
+      # Postgres max_connections and causes intermittent 500s ("sorry, too many
+      # clients already"). 4 suits a ~2 vCPU / 4 GB host; raise per host CPU but
+      # keep the total well under Postgres max_connections.
+      UVICORN_WORKERS: "${UVICORN_WORKERS:-4}"
+      # Release each request's DB connection immediately instead of holding it
+      # open (CONN_MAX_AGE). Without a pooler (pgbouncer), persistent connections
+      # pile up as dozens of IDLE backends that occupy every max_connections slot
+      # even while workers sit at ~1% CPU — the direct cause of the "too many
+      # clients" exhaustion. Set >0 again only once pgbouncer fronts Postgres.
+      DB_CONN_MAX_AGE: "${DB_CONN_MAX_AGE:-0}"
+      # Cap glibc malloc arenas (default 8*nproc) and trim freed memory back to
+      # the OS. UvicornWorker runs sync Django views in a thread pool; with the
+      # default arena count each worker's RSS ratchets up with per-thread
+      # fragmentation and never falls — the "workers grow to ~500 MB and never
+      # release" exhaustion. ARENA_MAX=2 is the Heroku-recommended value for
+      # lower memory; the small added malloc-lock contention is negligible here
+      # because these threads are I/O-bound (blocked on upstream AI calls, GIL
+      # released), so it does NOT reduce request concurrency. No worker
+      # recycling, timeout or worker-count change — live WS/SSE sessions are
+      # untouched.
+      MALLOC_ARENA_MAX: "2"
+      MALLOC_TRIM_THRESHOLD_: "131072"
+    command: >
+      sh -c "until python3 manage.py migrate --noinput; do echo 'Waiting for database...'; sleep 2; done && uvicorn core.asgi:application --host 0.0.0.0 --port 8000 --workers $${UVICORN_WORKERS:-$$(($$(nproc) * 2 + 1))} --timeout-keep-alive 75"
+    volumes: &code-volumes
+      - ./:/code
+      # Out-of-repo service-account keys, read-only. Create the host dir and set
+      # SECRETS_DIR=/run/secrets-sa in .env to load keys from here instead of
+      # /code/secrets (which lives in git). Harmless until SECRETS_DIR is changed.
+      - ${SECRETS_HOST_DIR:-/etc/generic-secrets}:/run/secrets-sa:ro
+    ports:
+      # Bind to loopback only: nginx (on the host) reaches it via localhost:${APP_PORT}.
+      # Publishing on 0.0.0.0 would let clients bypass nginx/Cloudflare and forge
+      # X-Real-IP, defeating every rate limit and ban.
+      - "127.0.0.1:${APP_PORT:-8010}:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    restart: "always"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fL http://localhost:8000/api/health/ || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  postgres:
+    image: postgres:16
+    # Raise max_connections from the image default of 100 to give headroom
+    # above the django worker pool.
+    # Keep django workers * peak-conns-per-worker under this.
+    command: ["postgres", "-c", "max_connections=200"]
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_DBNAME: postgres
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    ports:
+      # Loopback only — never expose Postgres to the internet. For remote DB
+      # admin use an SSH tunnel (ssh -L 5432:localhost:${DBPORT} server).
+      - "127.0.0.1:${DBPORT}:5432"
+    healthcheck:
+      test: [ "CMD-SHELL", "pg_isready -U postgres" ]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  # ─── Celery ───────────────────────────────────────────────────────
+  # Runs the scheduled jobs of CELERY_BEAT_SCHEDULE (core/settings.py). Same worker flags and memory caps as TaskZone;
+  # one process is enough for one weekly job that runs batch after batch.
+  celery_worker:
+    image: web-apis2-django
+    env_file: *env-files
+    environment:
+      DB_CONN_MAX_AGE: "${DB_CONN_MAX_AGE:-0}"
+    command: ["sh", "-c", "celery -A core worker --loglevel=info --concurrency=${CELERY_CONCURRENCY:-1} -Q default --max-tasks-per-child=200 --max-memory-per-child=400000 --without-gossip --without-mingle --without-heartbeat"]
+    volumes: *code-volumes
+    depends_on: &after-django
+      django:
+        condition: service_healthy
+    restart: "always"
+    stop_grace_period: 60s
+    mem_limit: 700m
+    healthcheck:
+      test: ["CMD-SHELL", "celery -A core inspect ping --timeout 5 || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 15s
+
+  # The scheduler. Never run two of them: every job would be queued twice.
+  celery_beat:
+    image: web-apis2-django
+    env_file: *env-files
+    command: ["celery", "-A", "core", "beat", "--loglevel=info", "--schedule=/var/celery/celerybeat-schedule"]
+    volumes:
+      - ./:/code
+      - celerybeat-data:/var/celery
+    depends_on: *after-django
+    restart: "always"
+    stop_grace_period: 30s
+    mem_limit: 250m
+
+  # ─── Redis ────────────────────────────────────────────────────────
+  # Shared cache backend across every Django worker in every service.
+  # Two things specifically rely on this being a *single* shared store
+  # rather than the per-process LocMemCache Django defaults to:
+  #   1. HMAC nonce-replay protection (core.utils.HMACAuthMixin) —
+  #      a nonce blocked on worker A must also be blocked on B-G and
+  #      on every other service's workers.
+  #   2. Future hot-rail caching (trending/new/popular) — meant to
+  #      hit the cache, not re-query Postgres per worker.
+  # `appendonly yes` gives durability on restart; we persist nonces
+  # for ~10 min so a Redis bounce shouldn't widen the replay window.
+  redis:
+    image: redis:7-alpine
+    restart: "always"
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+volumes:
+  postgres-data:
+  redis-data:
+  celerybeat-data:
