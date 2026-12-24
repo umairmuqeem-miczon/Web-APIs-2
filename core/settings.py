@@ -59,13 +59,25 @@ SECRET_REROLL_COMMAND = env('SECRET_REROLL_COMMAND', default='')
 DEBUG = env.bool('DEBUG', default=False)
 
 
-ALLOWED_HOSTS = ['*']
+# Host header allowlist. nginx (server_name) + the catch-all server already drop
+# unknown-Host / raw-IP traffic at the edge; scope it here too in production. Keep
+# localhost/127.0.0.1 in the prod list so the in-container Docker healthcheck
+# (Host: localhost) and loopback probes still pass. Default ['*'] leaves dev/test
+# unchanged. e.g. ALLOWED_HOSTS=songs.appjiant.com,localhost,127.0.0.1
+ALLOWED_HOSTS = env.list('ALLOWED_HOSTS', default=['*'])
 
-CORS_ALLOW_HEADERS = ['*'] 
-
-CORS_ALLOW_METHODS = ['*']  
-
-CORS_ALLOW_ALL_ORIGINS = True  
+# ── CORS ──────────────────────────────────────────────────────────────────
+# CORS is a BROWSER mechanism: native apps (okhttp / CFNetwork) send no Origin and
+# are unaffected, and django-cors-headers NEVER rejects a request — it only decides
+# which Access-Control-Allow-Origin header to return. So locking this down cannot
+# break the mobile API; it only stops other websites' browser JS from reading
+# responses. The only same-site browser consumers here are Swagger / admin.
+# Allow-all only in local dev; in production set CORS_ALLOWED_ORIGINS to this
+# site's own origin, e.g. CORS_ALLOWED_ORIGINS=https://songs.appjiant.com
+CORS_ALLOW_ALL_ORIGINS = env.bool('CORS_ALLOW_ALL_ORIGINS', default=DEBUG)
+CORS_ALLOWED_ORIGINS = env.list('CORS_ALLOWED_ORIGINS', default=[])
+CORS_ALLOW_HEADERS = ['*']
+CORS_ALLOW_METHODS = ['*']
 
 CSRF_TRUSTED_ORIGINS = env.list("CSRF_TRUSTED_ORIGINS", default=[])
 
@@ -144,8 +156,9 @@ if env.str("DATABASE_URL", default=None):
         "default": env.db()
     }
     # Persistent DB connections: reuse each worker's Postgres connection across
-    # requests instead of opening+closing one per request (there is no pgbouncer
-    # in front of Postgres, so this is a direct latency win). Purely a connection-
+    # requests instead of opening+closing one per request. In production PgBouncer
+    # (transaction pooling) fronts Postgres, which makes a >0 CONN_MAX_AGE safe —
+    # see deploy/docker-compose.prod.yml. Purely a connection-
     # lifecycle optimization — it does not change any query result, response shape,
     # or data value. CONN_HEALTH_CHECKS pings a reused connection at the start of
     # each request and transparently reconnects if Postgres dropped it (idle
@@ -158,6 +171,44 @@ if env.str("DATABASE_URL", default=None):
     # exhaust Postgres max_connections. Set DB_CONN_MAX_AGE>0 only with pgbouncer.
     DATABASES["default"]["CONN_MAX_AGE"] = env.int("DB_CONN_MAX_AGE", default=0)
     DATABASES["default"]["CONN_HEALTH_CHECKS"] = True
+
+    # PgBouncer in TRANSACTION pooling mode reuses one server connection across
+    # many client transactions, so a named server-side cursor opened in one
+    # transaction may not exist in the next — set DB_DISABLE_SERVER_SIDE_CURSORS=1
+    # whenever DATABASE_URL points at a transaction-mode pooler (prod does).
+    # Harmless off a pooler (Django just streams large querysets client-side).
+    # Default off so direct-Postgres dev/test is unchanged.
+    DATABASES["default"]["DISABLE_SERVER_SIDE_CURSORS"] = env.bool(
+        "DB_DISABLE_SERVER_SIDE_CURSORS", default=False
+    )
+
+    # Request-path fail-fast DB timeouts (statement / lock / idle-in-transaction).
+    # See core/db.py and deploy/sql/00-request-timeouts.sql. Delivered here as
+    # libpq startup OPTIONS: correct & immediate on a DIRECT Postgres connection.
+    # Behind PgBouncer TRANSACTION mode these are reset by DISCARD ALL between
+    # pooled transactions, so prod ALSO sets them per-role via that SQL (the
+    # durable path); keep the two in sync. Applied to the web request path ONLY —
+    # maintenance commands and the Celery worker/beat are EXEMPT (a migration or
+    # the weekly Audius refresh may legitimately run far longer than 8s). Set
+    # DB_APPLY_REQUEST_TIMEOUTS=0 to disable this layer entirely.
+    import core.db as _core_db
+
+    _is_postgres = "postgresql" in DATABASES["default"].get("ENGINE", "")
+    if (
+        _is_postgres
+        and env.bool("DB_APPLY_REQUEST_TIMEOUTS", default=True)
+        and not _core_db.request_timeouts_exempt()
+    ):
+        _timeout_opts = _core_db.request_timeout_options(
+            statement_ms=env.int("DB_STATEMENT_TIMEOUT_MS", default=8000),
+            lock_ms=env.int("DB_LOCK_TIMEOUT_MS", default=5000),
+            idle_tx_ms=env.int("DB_IDLE_TX_TIMEOUT_MS", default=10000),
+        )
+        if _timeout_opts:
+            _db_options = DATABASES["default"].setdefault("OPTIONS", {})
+            # Append so any options already present (e.g. sslmode) are preserved.
+            _prev_options = (_db_options.get("options") or "").strip()
+            _db_options["options"] = f"{_prev_options} {_timeout_opts}".strip()
 
 # Cache
 # ─────
@@ -256,6 +307,18 @@ SECURE_SSL_REDIRECT = not DEBUG
 # uvicorn's plaintext port, producing "Invalid HTTP request" log spam.
 SECURE_REDIRECT_EXEMPT = [r'^api/health/?$']
 
+# Admin / browser cookies travel only over HTTPS in production (the music API uses
+# bearer + HMAC header auth, not cookies; only Django admin / Swagger use a
+# session). Off in DEBUG so local http dev can still log in.
+SESSION_COOKIE_SECURE = not DEBUG
+CSRF_COOKIE_SECURE = not DEBUG
+
+# HSTS is set at the nginx edge (deploy/nginx/web_apis_nginx: Strict-Transport-
+# Security), which covers app, static AND error responses — so Django's own HSTS
+# is intentionally left off to avoid a duplicate header. Silence the deploy-check
+# false positive (security.W004) for it; HSTS is not actually missing.
+SILENCED_SYSTEM_CHECKS = ['security.W004']
+
 
 # Third-party API keys
 OPENAI_API_KEY = env('OPENAI_API_KEY', default='')
@@ -344,7 +407,11 @@ VDM00138_LIMITED_DAILY_REQUEST_LIMIT = env.int('VDM00138_LIMITED_DAILY_REQUEST_L
 VDM00138_FLOOR_MINT_DAILY_PER_IP = env.int('VDM00138_FLOOR_MINT_DAILY_PER_IP', default=200)
 
 # ── Celery (worker and beat services in docker-compose.yml; same setup as TaskZone) ──
-CELERY_BROKER_URL = CACHES["default"]["LOCATION"]
+# Broker on the durable `redis-buffers` instance (noeviction + AOF; see
+# deploy/redis/redis-buffers.conf) so a queued task message is never LRU-evicted
+# or lost on a restart — critical for the weekly refresh job. Falls back to the
+# cache Redis for single-instance dev where REDIS_BUFFER_URL is unset.
+CELERY_BROKER_URL = env("REDIS_BUFFER_URL", default=CACHES["default"]["LOCATION"])
 CELERY_TASK_SERIALIZER = 'json'
 CELERY_ACCEPT_CONTENT = ['json']
 CELERY_TASK_IGNORE_RESULT = True

@@ -73,7 +73,11 @@ services:
       start_period: 10s
 
   postgres:
-    image: postgres:16
+    # Pinned to match deploy/docker-compose.prod.yml (bookworm/glibc 2.36) so dev and
+    # prod share the same Postgres collation library and dev never shows the
+    # "collation version mismatch" warning. If a pre-existing dev volume warns after
+    # this pin, run once:  REINDEX DATABASE postgres;  ALTER DATABASE postgres REFRESH COLLATION VERSION;
+    image: postgres:16.16-bookworm
     # Raise max_connections from the image default of 100 to give headroom
     # above the django worker pool.
     # Keep django workers * peak-conns-per-worker under this.
@@ -142,7 +146,9 @@ services:
   # `appendonly yes` gives durability on restart; we persist nonces
   # for ~10 min so a Redis bounce shouldn't widen the replay window.
   redis:
-    image: redis:7-alpine
+    # Pinned to match deploy/docker-compose.prod.yml. Dev keeps a single Redis for
+    # both cache and the Celery broker; prod splits them (see deploy/).
+    image: redis:8.12-alpine
     restart: "always"
     command: ["redis-server", "--appendonly", "yes"]
     volumes:

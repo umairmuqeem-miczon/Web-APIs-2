@@ -1,0 +1,201 @@
+# ============================================================================
+# Web-Apis2 — songs.appjiant.com  (Audius music API, app-only: Android okhttp /
+# iOS CFNetwork). Install as /etc/nginx/sites-available/web_apis_nginx and
+# symlink into sites-enabled. Adapted from the generic_apis_nginx sample.
+#
+# What this does
+#   * Drops scanners, Python/curl/wget/headless clients and known bad bots (map
+#     below) — EXCEPT on /api/_internal/ (your server-to-server TaskZone push,
+#     which may legitimately use a Python HTTP client; it is gated by its own HMAC).
+#   * Locks /ai/138/* to real app user-agents (okhttp|CFNetwork|Darwin). Nothing
+#     else reaches the music/attest backend.
+#   * Per-IP rate + connection limits, short slowloris timeouts, tiny body caps
+#     (this API has no uploads), server_tokens off, HSTS.
+#   * Serves /static/ (Django admin + Swagger UI) and /media/ from disk.
+#
+# Upstream: the django container publishes 127.0.0.1:${APP_PORT:-8000}.
+# ============================================================================
+
+# ─── Global protection (http context) ──────────────────────────────────────
+client_body_timeout      10s;
+client_header_timeout    10s;
+keepalive_timeout        30s;
+reset_timedout_connection on;
+send_timeout             10s;
+
+limit_req_zone  $binary_remote_addr zone=general_limit:10m rate=30r/s;
+limit_req_zone  $binary_remote_addr zone=music_limit:10m   rate=10r/s;
+limit_req_zone  $binary_remote_addr zone=attest_limit:10m  rate=20r/m;
+limit_conn_zone $binary_remote_addr zone=conn_per_ip:10m;
+
+limit_req_status  429;
+limit_conn_status 429;
+server_tokens off;
+
+# Audit log for the app surface: status + the signing headers the app sends.
+log_format aiaudit '$remote_addr - [$time_local] "$request" $status '
+                   'nonce="$http_x_sig_nonce" ua="$http_user_agent"';
+
+# Bad user-agents: empty, scanners, generic HTTP libraries, headless browsers.
+map $http_user_agent $ua_bad {
+    default                                                       0;
+    ""                                                            1;
+    "~*(nikto|sqlmap|nmap|masscan|nessus|hydra|wpscan)"           1;
+    "~*(gobuster|dirbuster|wfuzz|ffuf|feroxbuster)"               1;
+    "~*(zgrab|zmap|httperf|siege|vegeta|censys)"                  1;
+    "~*(SemrushBot|AhrefsBot|MJ12bot|DotBot|PetalBot|Bytespider)" 1;
+    "~*(python-httpx|python-requests|aiohttp|scrapy|Go-http-client|node-fetch|axios|libwww-perl)" 1;
+    "~*(curl|wget|HTTPie|urllib|Apache-HttpClient|Java/|Guzzle|winhttp|powershell|HeadlessChrome|PhantomJS|puppeteer|playwright|PostmanRuntime|Insomnia)" 1;
+}
+
+# Exempt the server-to-server internal push (/api/_internal/…) from the UA block:
+# TaskZone may call it with a Python/HTTP client, and it is authenticated by HMAC
+# in the app. Everything else keeps the bad-bot gate.
+map $uri $path_internal {
+    default              0;
+    "~^/api/_internal/"  1;
+}
+map "$ua_bad$path_internal" $is_bad_bot {
+    default 0;
+    "10"    1;   # bad UA AND not an internal path -> block
+    # "11" = bad UA but internal path -> allowed (0)
+}
+
+# Upstream django (uvicorn) with keepalive connection reuse.
+upstream web_apis2 {
+    server 127.0.0.1:8000  max_fails=3 fail_timeout=10s;
+    keepalive 32;
+}
+
+# ============================================================================
+# HTTP :80 — ACME challenge + redirect everything else to HTTPS.
+# ============================================================================
+server {
+    listen 80;
+    listen [::]:80;
+    server_name songs.appjiant.com;
+
+    location /.well-known/acme-challenge/ {
+        root /var/www/html;
+    }
+
+    location / {
+        return 301 https://$host$request_uri;
+    }
+}
+
+# ============================================================================
+# HTTPS :443 — songs.appjiant.com
+# ============================================================================
+server {
+    listen 443 ssl;
+    listen [::]:443 ssl;
+    http2 on;
+    server_name songs.appjiant.com;
+
+    ssl_certificate     /etc/letsencrypt/live/songs.appjiant.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/songs.appjiant.com/privkey.pem;
+    include /etc/letsencrypt/options-ssl-nginx.conf;
+    ssl_dhparam /etc/letsencrypt/ssl-dhparams.pem;
+
+    # Drop scanners / bad bots (internal push exempted via the map above).
+    if ($is_bad_bot) { return 444; }
+
+    # Per-IP connection ceiling (slowloris / socket exhaustion guard).
+    limit_conn conn_per_ip 20;
+
+    # No uploads in this API — keep bodies tiny by default; raise per-location.
+    client_max_body_size 1m;
+
+    # HSTS (API is HTTPS-only; SECURE_SSL_REDIRECT is also on in Django).
+    add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+
+    proxy_connect_timeout 10s;
+    proxy_send_timeout    30s;
+    proxy_read_timeout    30s;
+    send_timeout          30s;
+
+    proxy_http_version 1.1;
+    proxy_set_header Connection "";          # reuse upstream keepalive
+    proxy_set_header Host              $host;
+    proxy_set_header X-Real-IP         $remote_addr;
+    proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header X-Forwarded-Host  $host;
+
+    # Block probes for secrets / common exploit paths.
+    location ~* (\.env|\.git|wp-login|wp-admin|xmlrpc\.php|phpmyadmin|\.php$|/vendor/) {
+        return 444;
+    }
+
+    # ── Health (no auth, no log, no redirect) ──────────────────────────────
+    location = /api/health/ {
+        access_log off;
+        proxy_pass http://web_apis2;
+    }
+
+    # ── Attest bootstrap: POST /ai/138/attest (no bearer yet) ──────────────
+    # App-only; tight rate limit (called rarely, once per session). No method
+    # gate here beyond the app's own 405 — but only POST is accepted by Django.
+    location = /ai/138/attest {
+        if ($http_user_agent !~* (okhttp|CFNetwork|Darwin)) { return 444; }
+        client_max_body_size 256k;        # a small Play Integrity token
+        limit_req  zone=attest_limit burst=10 nodelay;
+        limit_conn conn_per_ip 10;
+        access_log /var/log/nginx/webapis2_audit.log aiaudit;
+        proxy_pass http://web_apis2;
+    }
+
+    # ── Music API: GET /ai/138/<path> (bearer + HMAC signature, in-app) ─────
+    # App-only gate. Mixed-method is fine: these are GETs, attest above is POST —
+    # so, unlike the image sample, we do NOT force a request method here.
+    location /ai/138/ {
+        if ($http_user_agent !~* (okhttp|CFNetwork|Darwin)) { return 444; }
+        client_max_body_size 64k;         # music GETs carry no body
+        limit_req  zone=music_limit burst=20 nodelay;
+        limit_conn conn_per_ip 15;
+        access_log /var/log/nginx/webapis2_audit.log aiaudit;
+        proxy_pass http://web_apis2;
+    }
+
+    # ── Server-to-server internal push (TaskZone → secrets/promo upsert) ────
+    # UA block already exempted above; authenticity is the endpoint's own HMAC.
+    location /api/_internal/ {
+        client_max_body_size 2m;
+        limit_req zone=general_limit burst=20 nodelay;
+        proxy_pass http://web_apis2;
+    }
+
+    # ── Static (Django admin + Swagger UI assets) and media ────────────────
+    location /static/ {
+        alias /var/www/generic2/staticfiles/;
+        access_log off;
+        expires 7d;
+        limit_req zone=general_limit burst=60 nodelay;
+    }
+    location /media/ {
+        alias /var/www/generic2/media/;
+        limit_req zone=general_limit burst=60 nodelay;
+    }
+
+    # ── Swagger/ReDoc, admin, redeem/promo app endpoints, everything else ──
+    # (Reachable in a browser for developers; keep /admin/ IP-restricted if you
+    #  can — see deploy/README.md.)
+    location / {
+        limit_req zone=general_limit burst=60 nodelay;
+        proxy_pass http://web_apis2;
+    }
+}
+
+# ============================================================================
+# Catch-all: drop scanners hitting the raw IP / unknown Host / no-SNI TLS.
+# ============================================================================
+server {
+    listen 80 default_server;
+    listen [::]:80 default_server;
+    listen 443 ssl default_server;
+    listen [::]:443 ssl default_server;
+    server_name _;
+    ssl_reject_handshake on;
+    return 444;
+}

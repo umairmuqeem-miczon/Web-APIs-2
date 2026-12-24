@@ -1,0 +1,235 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# Web-Apis2 — PRODUCTION compose (songs.appjiant.com).
+#
+# Hardened, Drama-parity stack (see D:\Projects\Drama\deploy). Differences vs the
+# dev ../docker-compose.yml:
+#   * PgBouncer (transaction pooling) fronts Postgres -> DB_CONN_MAX_AGE>0 is now
+#     safe and worker counts can rise without "too many clients already".
+#   * TWO Redis instances: `redis` (Django cache: nonces + counters + catalog,
+#     durable noeviction+AOF) and `redis-buffers` (Celery broker, durable). See
+#     redis/*.conf for why both are durable (not Drama's LRU cache).
+#   * App services get raised file-descriptor ulimits for high connection fan-in.
+#   * Code is BAKED into the image (no ./:/code bind mount); staticfiles is a host
+#     bind mount so the host nginx can serve /static/ (admin + Swagger).
+#
+# NOTHING is exposed to the internet except via the host nginx (deploy/nginx/).
+# Postgres / PgBouncer / Redis bind to loopback only. Fill values in ../.env (see
+# .env.prod.example) and ../secrets.env — never commit real secrets.
+#
+# Run:  cd /var/www/generic2 && docker compose -f deploy/docker-compose.prod.yml up -d --build
+# ─────────────────────────────────────────────────────────────────────────────
+name: web-apis2
+
+services:
+  # ─── HTTP + WebSockets (uvicorn) ──────────────────────────────────────────
+  # Raw uvicorn, no per-request timeout — the right shape for endpoints that may
+  # legitimately run a few seconds against Audius / Play Integrity and for any WS
+  # consumer. Same choice as Drama's `django` service (gunicorn's hard 30s cap is
+  # a VOD-only concern there, and Web-Apis2 has no VOD fast path). Migrations and
+  # collectstatic run here on boot.
+  django:
+    image: web-apis2-django
+    build:
+      context: ..
+      args:
+        SECRET_KEY: ${SECRET_KEY}
+    env_file: &env-files
+      - ../.env
+      # Server-only secrets (SECRET_STORE_KEYS, provider keys, real SECRET_KEY, …)
+      # kept in a git-ignored ../secrets.env on the droplet, NEVER in the repo.
+      # Later file wins, so its values override anything of the same name in .env.
+      - path: ../secrets.env
+        required: false
+    environment:
+      # Pin workers (don't auto-size to nproc*2+1): each worker holds a pooled
+      # connection; keep (django + celery) well under PgBouncer MAX_CLIENT_CONN.
+      UVICORN_WORKERS: "${UVICORN_WORKERS:-4}"
+      # Safe now: PgBouncer multiplexes, so persistent app<->pgbouncer connections
+      # no longer pin a Postgres backend each.
+      DB_CONN_MAX_AGE: "${DB_CONN_MAX_AGE:-60}"
+      DB_DISABLE_SERVER_SIDE_CURSORS: "1"      # required with transaction pooling
+      DATABASE_URL: "${DATABASE_URL}"           # -> postgresql://...@pgbouncer:6432/postgres
+      REDIS_URL: "${REDIS_URL:-redis://redis:6379/0}"
+      REDIS_BUFFER_URL: "${REDIS_BUFFER_URL:-redis://redis-buffers:6379/0}"
+      REDIS_MAX_CONNECTIONS: "${REDIS_MAX_CONNECTIONS:-50}"
+      # Cap glibc malloc arenas + trim freed memory back to the OS so each
+      # UvicornWorker's RSS stays flat (I/O-bound threads, GIL released).
+      MALLOC_ARENA_MAX: "2"
+      MALLOC_TRIM_THRESHOLD_: "131072"
+    command: >
+      sh -c "until python3 manage.py migrate --noinput; do echo 'Waiting for database...'; sleep 2; done
+      && python3 manage.py collectstatic --noinput
+      && uvicorn core.asgi:application --host 0.0.0.0 --port 8000
+      --workers $${UVICORN_WORKERS:-4} --timeout-keep-alive 75"
+    volumes: &code-volumes
+      # Collected static written to the host so the host nginx serves /static/
+      # (Django admin + drf-spectacular Swagger UI assets).
+      - ../staticfiles:/code/staticfiles
+      - ../media:/code/media
+      # Out-of-repo service-account keys (Play Integrity), read-only. Set
+      # SECRETS_DIR=/run/secrets-sa in .env to load keys from here.
+      - ${SECRETS_HOST_DIR:-/etc/webapis2-secrets}:/run/secrets-sa:ro
+    ports:
+      # Loopback only — nginx (on the host) reaches it via localhost:8000.
+      - "127.0.0.1:${APP_PORT:-8000}:8000"
+    ulimits:
+      nofile: {soft: 65535, hard: 65535}
+    depends_on:
+      pgbouncer: {condition: service_started}
+      redis: {condition: service_healthy}
+      redis-buffers: {condition: service_healthy}
+    restart: "always"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fL http://localhost:8000/api/health/ || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+  # ─── Celery worker ────────────────────────────────────────────────────────
+  # Runs CELERY_BEAT_SCHEDULE jobs (the weekly Audius refresh). IS_CELERY=1 marks
+  # this as a background process so core/db.py EXEMPTS it from the 8s request-path
+  # statement cap (a batch job is not the request path). One process is enough for
+  # one weekly job that runs batch-after-batch.
+  celery_worker:
+    image: web-apis2-django
+    env_file: *env-files
+    environment:
+      IS_CELERY: "1"
+      DB_CONN_MAX_AGE: "${DB_CONN_MAX_AGE:-60}"
+      DB_DISABLE_SERVER_SIDE_CURSORS: "1"
+      DATABASE_URL: "${DATABASE_URL}"
+      REDIS_URL: "${REDIS_URL:-redis://redis:6379/0}"
+      REDIS_BUFFER_URL: "${REDIS_BUFFER_URL:-redis://redis-buffers:6379/0}"
+      REDIS_MAX_CONNECTIONS: "${REDIS_MAX_CONNECTIONS:-50}"
+      MALLOC_ARENA_MAX: "2"
+      MALLOC_TRIM_THRESHOLD_: "131072"
+    command: ["sh", "-c", "celery -A core worker --loglevel=info --concurrency=${CELERY_CONCURRENCY:-1} -Q default --max-tasks-per-child=200 --max-memory-per-child=400000 --without-gossip --without-mingle --without-heartbeat"]
+    depends_on:
+      django: {condition: service_healthy}
+      pgbouncer: {condition: service_started}
+      redis-buffers: {condition: service_healthy}
+    restart: "always"
+    stop_grace_period: 60s
+    mem_limit: 700m
+    healthcheck:
+      test: ["CMD-SHELL", "celery -A core inspect ping --timeout 5 || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 20s
+
+  # ─── Celery beat (scheduler) ──────────────────────────────────────────────
+  # Never run two of these: every job would be queued twice.
+  celery_beat:
+    image: web-apis2-django
+    env_file: *env-files
+    environment:
+      IS_CELERY: "1"
+      DATABASE_URL: "${DATABASE_URL}"
+      REDIS_BUFFER_URL: "${REDIS_BUFFER_URL:-redis://redis-buffers:6379/0}"
+    command: ["celery", "-A", "core", "beat", "--loglevel=info", "--schedule=/var/celery/celerybeat-schedule"]
+    volumes:
+      - celerybeat-data:/var/celery
+    depends_on:
+      django: {condition: service_healthy}
+      redis-buffers: {condition: service_healthy}
+    restart: "always"
+    stop_grace_period: 30s
+    mem_limit: 250m
+
+  # ─── PgBouncer — transaction pooling in front of Postgres ─────────────────
+  pgbouncer:
+    # Pinned (not :latest) for reproducible prod builds. v1.26.1 carries the
+    # PgBouncer 1.26.0/1.26.1 CVE fixes (SCRAM auth-bypass + unauthenticated-DoS
+    # crash). Verify/update against https://hub.docker.com/r/edoburu/pgbouncer/tags.
+    image: edoburu/pgbouncer:v1.26.1-p0
+    environment:
+      DB_HOST: postgres
+      DB_PORT: "5432"
+      DB_USER: postgres
+      DB_PASSWORD: ${POSTGRES_PASSWORD}
+      POOL_MODE: transaction
+      MAX_CLIENT_CONN: "2000"
+      DEFAULT_POOL_SIZE: "40"
+      MIN_POOL_SIZE: "10"
+      RESERVE_POOL_SIZE: "10"
+      # Shed fast when the pool is saturated instead of hanging to the 120s default.
+      QUERY_WAIT_TIMEOUT: "20"
+      # Transaction mode cannot replay session state (prepared statements etc.).
+      SERVER_RESET_QUERY: DISCARD ALL
+      IGNORE_STARTUP_PARAMETERS: extra_float_digits
+    # No host port: the app reaches PgBouncer only over the internal Docker
+    # network (DATABASE_URL -> pgbouncer:6432). Nothing on the host needs it, so
+    # don't widen the attack surface. For admin, connect to Postgres directly
+    # (127.0.0.1:${DBPORT}) — see deploy/sql/00-request-timeouts.sql.
+    expose: ["6432"]
+    depends_on:
+      postgres: {condition: service_healthy}
+    restart: "always"
+
+  postgres:
+    # Pinned minor + base-OS variant (bookworm = glibc 2.36) so the server's
+    # collation library stays identical to the one the data volume was created
+    # with (no "collation version mismatch" on a re-pull). If you ever bump the
+    # base, run once:  REINDEX DATABASE postgres; ALTER DATABASE postgres REFRESH COLLATION VERSION;
+    image: postgres:16.16-bookworm
+    # With PgBouncer absorbing fan-in, keep max_connections modest; tune
+    # shared_buffers ~25% RAM and effective_cache_size ~70% RAM per host.
+    command:
+      - postgres
+      - "-c"
+      - "max_connections=100"
+      - "-c"
+      - "shared_buffers=${PG_SHARED_BUFFERS:-512MB}"
+      - "-c"
+      - "effective_cache_size=${PG_EFFECTIVE_CACHE:-1536MB}"
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_DBNAME: postgres
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    ports:
+      # Loopback only — never expose Postgres. For remote admin use an SSH tunnel
+      # (ssh -L 5432:localhost:${DBPORT:-5433} server).
+      - "127.0.0.1:${DBPORT:-5433}:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  # ─── Redis: Django cache (nonces + counters + catalog) — durable ──────────
+  redis:
+    image: redis:8.12-alpine
+    restart: "always"
+    command: ["redis-server", "/usr/local/etc/redis/redis.conf"]
+    volumes:
+      - ./redis/redis.conf:/usr/local/etc/redis/redis.conf:ro
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  # ─── Redis: Celery broker — durable (isolated from the cache) ─────────────
+  redis-buffers:
+    image: redis:8.12-alpine
+    restart: "always"
+    command: ["redis-server", "/usr/local/etc/redis/redis.conf"]
+    volumes:
+      - ./redis/redis-buffers.conf:/usr/local/etc/redis/redis.conf:ro
+      - redis-buffers-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+volumes:
+  postgres-data:
+  redis-data:
+  redis-buffers-data:
+  celerybeat-data:

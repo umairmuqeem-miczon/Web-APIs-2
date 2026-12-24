@@ -55,7 +55,18 @@ Connection-pool tuning
 from __future__ import annotations
 
 import logging
+import os
 import time
+
+# Per-worker Redis connection-pool ceiling. Each Uvicorn/Celery worker keeps its
+# own pool; bounding it stops a traffic spike (or a slow Redis) from opening an
+# unbounded number of sockets and exhausting Redis `maxclients` or the worker's
+# file descriptors. Sized to (threads per worker + headroom); override per host
+# with REDIS_MAX_CONNECTIONS. 0 = unbounded (redis-py default).
+try:
+    _REDIS_MAX_CONNECTIONS = int(os.environ.get("REDIS_MAX_CONNECTIONS", "50"))
+except ValueError:
+    _REDIS_MAX_CONNECTIONS = 50
 
 from django.core.cache.backends.base import DEFAULT_TIMEOUT
 from django.core.cache.backends.locmem import LocMemCache
@@ -110,6 +121,9 @@ class _TunedRedisCacheClient(RedisCacheClient):
             "retry_on_timeout": True,
             "health_check_interval": 30,
         })
+        # Bound the pool so a spike can't open unlimited sockets to Redis.
+        if _REDIS_MAX_CONNECTIONS > 0:
+            pool.max_connections = _REDIS_MAX_CONNECTIONS
         return pool
 
 

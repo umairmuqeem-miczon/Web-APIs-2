@@ -4,7 +4,10 @@ verify_ssl = true
 name = "pypi"
 
 [packages]
-django = "*"
+# Pinned to the 5.2 LTS major (security-supported to Apr 2028) — the version the
+# test suite is validated against. Avoids a re-lock silently jumping to a non-LTS
+# Django major (6.x) while we are only moving the Python runtime to 3.12.
+django = ">=5.2,<6"
 djangorestframework = "*"
 django-environ = "*"
 psycopg2-binary = "*"
@@ -33,4 +36,4 @@ pytest = "*"
 pytest-django = "*"
 
 [requires]
-python_version = "3.11"
+python_version = "3.12"
