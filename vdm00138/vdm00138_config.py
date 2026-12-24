@@ -41,6 +41,17 @@ _SPEC = (
 )
 
 
+def cfg_int(name, default):
+    """Integer from the cfg() store / settings (as PR00125): the store delivers text, and a value that is not a whole
+    number yields `default` instead of failing every request that reads it."""
+    value = cfg(name, project_key=PROJECT_KEY, default=default)
+    try:
+        return int(str(value).strip())
+    except ValueError:
+        logger.error("vdm00138: %s is not a whole number, using %s", name, default)
+        return default
+
+
 def _overrides():
     """The admin-row override dict (field -> value or None), briefly cached. Returns
     {} when no row exists or on any error (so the store/settings values stand)."""

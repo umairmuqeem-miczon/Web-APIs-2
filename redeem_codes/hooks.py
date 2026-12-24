@@ -1,7 +1,7 @@
 """
 A tiny, generic success-hook registry for the managed redeem flow.
 
-A project (e.g. Genora, in genora_proxy) can register a callback that runs AFTER a
+A project (e.g. Genora, in Web-APIs) can register a callback that runs AFTER a
 successful redeem, to do project-specific work (Genora writes a reviewer-access
 grant). This keeps the project logic out of the shared ``redeem_codes`` engine:
 ``redeem_code()`` is untouched, and a project that registers no hook is unaffected

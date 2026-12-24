@@ -2,12 +2,12 @@
 
     python manage.py refresh_vdm00138_answers
 
-Same batches, limits and progress as the weekly run (genora_proxy/vdm00138_refresh.py). Useful once after the first deploy,
+Same batches, limits and progress as the weekly run (vdm00138/vdm00138_refresh.py). Useful once after the first deploy,
 and to continue a run that stopped. Safe to repeat: only answers not checked this week are asked from Audius.
 """
 from django.core.management.base import BaseCommand
 
-from genora_proxy import vdm00138_refresh
+from vdm00138 import vdm00138_refresh
 
 
 class Command(BaseCommand):

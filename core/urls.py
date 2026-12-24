@@ -1,7 +1,7 @@
 """
 URL configuration for core project.
 
-Project endpoints live in genora_proxy/urls.py; every other app is mounted here under its own prefix.
+Project endpoints live in vdm00138/urls.py; every other app is mounted here under its own prefix.
 """
 from django.conf import settings
 from django.conf.urls.static import static
@@ -22,7 +22,7 @@ urlpatterns = [
     # TaskZone secret push: internal /api/_internal/secrets/upsert.
     path('', include('backend_secrets.urls')),
 
-    path('', include('genora_proxy.urls')),
+    path('', include('vdm00138.urls')),
 
     # API schema and documentation
     path('api/schema/', SpectacularAPIView.as_view(), name='schema'),

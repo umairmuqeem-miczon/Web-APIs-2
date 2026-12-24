@@ -5,7 +5,7 @@ Django project for new AI and app APIs, with the same structure and rules as Web
 | Folder | What it holds |
 |---|---|
 | `core/` | settings, URLs, cache, HMAC helpers, abuse guard |
-| `genora_proxy/` | API projects (`<id>_*.py`) and the helpers they share |
+| `vdm00138/` | API projects (`<id>_*.py`) and the helpers they share |
 | `generic_apis/` | health check, moderation, Gemini fallback, OpenAI error shield, WebSocket auth |
 | `redeem_codes/` | shared promo / redeem-code engine |
 | `backend_secrets/` | encrypted key store (`cfg()`) |

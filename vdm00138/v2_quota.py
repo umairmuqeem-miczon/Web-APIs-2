@@ -42,6 +42,12 @@ def _next_utc_midnight(now=None):
     return now.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
 
 
+def seconds_until_reset():
+    """Whole seconds until the daily quota resets, for a Retry-After header (at least 1)."""
+    now = timezone.now()
+    return max(1, int((_next_utc_midnight(now) - now).total_seconds()))
+
+
 def _rate_limit_response(message="Daily limit reached", *, with_reset=False):
     """Standard daily-quota 429. ``error`` / ``message`` are unchanged and stable.
 
@@ -54,7 +60,7 @@ def _rate_limit_response(message="Daily limit reached", *, with_reset=False):
     if with_reset:
         reset = _next_utc_midnight()
         body["reset_at"] = reset.isoformat().replace("+00:00", "Z")
-        headers["Retry-After"] = str(max(1, int((reset - timezone.now()).total_seconds())))
+        headers["Retry-After"] = str(seconds_until_reset())
     resp = HttpResponse(json.dumps(body), status=429, content_type="application/json")
     for key, value in headers.items():
         resp[key] = value

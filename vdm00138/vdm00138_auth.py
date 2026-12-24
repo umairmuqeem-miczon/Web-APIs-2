@@ -7,7 +7,7 @@ VDM00138 (Video Downloader App - Mesh) bearer authentication and per-install lim
        (X-Sig-Timestamp / X-Sig-Nonce / X-Signature, HMAC-SHA256 keyed with the session_key returned at attest,
        query-bound and replay-protected). VDM00138BearerAuthMixin checks both.
 
-The token lives in the shared Redis-backed v2 session store (genora_proxy/v2_security.py), so it expires on its own and
+The token lives in the shared Redis-backed v2 session store (vdm00138/v2_security.py), so it expires on its own and
 can be revoked at once. A valid bearer is required in every enforcement mode.
 
 Limits: a per-minute cap on every call, and a daily cap that counts only the calls that reach Audius (InstallMeter): an
@@ -24,12 +24,13 @@ from rest_framework.exceptions import APIException, MethodNotAllowed
 from rest_framework.views import APIView
 
 from . import v2_security as v2
-from .v2_quota import release_v2_usage, reserve_v2_usage
+from .v2_quota import release_v2_usage, reserve_v2_usage, seconds_until_reset
 from .views import backend_error
 
 logger = logging.getLogger(__name__)
 
 QUOTA_NAMESPACE = "vdm138:audius"
+MINUTE_SECONDS = 60
 
 
 class VDM00138AuthError(Exception):
@@ -42,7 +43,11 @@ class VDM00138AuthError(Exception):
 
 
 class VDM00138RateLimited(Exception):
-    """This install is over its per-minute or daily cap."""
+    """This install is over its per-minute or daily cap; `retry_after` is in seconds."""
+
+    def __init__(self, message, retry_after):
+        super().__init__(message)
+        self.retry_after = retry_after
 
 
 def _require_signature():
@@ -81,7 +86,7 @@ class InstallMeter:
 
     def reserve(self):
         if reserve_v2_usage(self._request, "text", namespace=QUOTA_NAMESPACE, limit=self._limit) is not None:
-            raise VDM00138RateLimited("Daily limit reached. Please try again tomorrow.")
+            raise VDM00138RateLimited("Daily limit reached. Please try again tomorrow.", seconds_until_reset())
 
     def release(self):
         release_v2_usage(self._request, "text", namespace=QUOTA_NAMESPACE, limit=self._limit)
@@ -95,12 +100,12 @@ def check_minute_limit(request):
         return
     key = f"vdm138:rl:{request.v2_install_id}"
     try:
-        over = not cache.add(key, 1, timeout=60) and cache.incr(key) > limit
+        over = not cache.add(key, 1, timeout=MINUTE_SECONDS) and cache.incr(key) > limit
     except Exception:
         logger.exception("vdm00138: per-minute limit check failed")
         return
     if over:
-        raise VDM00138RateLimited("Too many requests. Please slow down.")
+        raise VDM00138RateLimited("Too many requests. Please slow down.", MINUTE_SECONDS)
 
 
 # ─── Bearer auth mixin ──────────────────────────────────────────────────────

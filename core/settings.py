@@ -81,7 +81,7 @@ INSTALLED_APPS = [
 
     # project apps
     'generic_apis',
-    'genora_proxy',
+    'vdm00138',
     'redeem_codes',
     'backend_secrets',
 
@@ -272,7 +272,7 @@ GEMINI_FALLBACK_API_KEY = env('GEMINI_FALLBACK_API_KEY', default='')
 API_HMAC_KEY_ID = env('API_HMAC_KEY_ID', default='')
 API_HMAC_SECRET = env('API_HMAC_SECRET', default='')
 
-# ─── Shared session / signature settings (genora_proxy/v2_security.py) ───
+# ─── Shared session / signature settings (vdm00138/v2_security.py) ───
 # The GENORA_ names are kept from Web-APIs so project modules can be copied over unchanged.
 # Session lifetime (seconds). Client re-handshakes after this. 3600 = 1 hour.
 GENORA_V2_SESSION_TTL_SECONDS = env.int('GENORA_V2_SESSION_TTL_SECONDS', default=3600)
@@ -309,7 +309,7 @@ ABUSE_GUARD_BYPASS_TOKEN = env('ABUSE_GUARD_BYPASS_TOKEN', default='')
 ABUSE_GUARD_ALLOW_IPS = env.list('ABUSE_GUARD_ALLOW_IPS', default=[])
 
 # ── VDM00138 Video Downloader App - Mesh (Android) — Audius music API + Google Play Integrity ──
-# See genora_proxy/vdm00138_*.py. The key is the API bearer token from https://api.audius.co/plans (free plan: 500,000 calls
+# See vdm00138/vdm00138_*.py. The key is the API bearer token from https://api.audius.co/plans (free plan: 500,000 calls
 # per 30 days, 10 per second). There is no shared Audius key, so there is no fallback key.
 VDM00138_AUDIUS_API_KEY = env('VDM00138_AUDIUS_API_KEY', default='')
 VDM00138_PROXY_TIMEOUT_SECONDS = env.int('VDM00138_PROXY_TIMEOUT_SECONDS', default=15)
@@ -338,7 +338,7 @@ VDM00138_ACCESS_TOKEN_TTL_SECONDS = env.int('VDM00138_ACCESS_TOKEN_TTL_SECONDS',
 VDM00138_SESSION_MINT_IP_LIMIT = env.int('VDM00138_SESSION_MINT_IP_LIMIT', default=30)
 VDM00138_REQUIRE_REQUEST_SIGNATURE = env.bool('VDM00138_REQUIRE_REQUEST_SIGNATURE', default=True)
 # Failing-device floor. These and the enforcement mode can be changed live in the Django admin
-# (VDM00138PlayIntegrityConfig) or the cfg() store; see genora_proxy/vdm00138_config.py.
+# (VDM00138PlayIntegrityConfig) or the cfg() store; see vdm00138/vdm00138_config.py.
 VDM00138_INTEGRITY_UNAVAILABLE_STATUS = env.int('VDM00138_INTEGRITY_UNAVAILABLE_STATUS', default=425)
 VDM00138_LIMITED_DAILY_REQUEST_LIMIT = env.int('VDM00138_LIMITED_DAILY_REQUEST_LIMIT', default=50)
 VDM00138_FLOOR_MINT_DAILY_PER_IP = env.int('VDM00138_FLOOR_MINT_DAILY_PER_IP', default=200)
@@ -364,7 +364,7 @@ CELERY_TASK_DEFAULT_QUEUE = 'default'
 CELERY_BEAT_SCHEDULE = {
     # Sunday 03:00 UTC. The task refreshes one small batch and queues the next one, checking the Audius limit first.
     'refresh-vdm00138-answers': {
-        'task': 'genora_proxy.tasks.refresh_vdm00138_answers',
+        'task': 'vdm00138.tasks.refresh_vdm00138_answers',
         'schedule': crontab(hour=3, minute=0, day_of_week=0),
         'options': {'expires': 3600},
     },
@@ -485,11 +485,11 @@ SESSION_COOKIE_SECURE = not DEBUG
 # loggers fall back to Python's last-resort handler at WARNING. That silently
 # drops every logger.info(...) in production — including the Play Integrity
 # monitor verdict line and the enforce-mode BLOCK reason line
-# (genora_proxy/play_integrity.py), which are exactly what we need to diagnose
-# per-device attestation failures. This config sends genora_proxy INFO+ to the
+# (vdm00138/play_integrity.py), which are exactly what we need to diagnose
+# per-device attestation failures. This config sends vdm00138 INFO+ to the
 # container stream (stderr, captured by `docker logs`) while leaving the root
 # logger at WARNING so nothing else gets noisier.
-GENORA_PROXY_LOG_LEVEL = env('GENORA_PROXY_LOG_LEVEL', default='INFO')
+VDM00138_LOG_LEVEL = env('VDM00138_LOG_LEVEL', default='INFO')
 
 LOGGING = {
     'version': 1,
@@ -511,10 +511,10 @@ LOGGING = {
     },
     'loggers': {
         # Surface Play Integrity monitor/enforce lines (logged at INFO) to the
-        # container stream. Bump to DEBUG via GENORA_PROXY_LOG_LEVEL if needed.
-        'genora_proxy': {
+        # container stream. Bump to DEBUG via VDM00138_LOG_LEVEL if needed.
+        'vdm00138': {
             'handlers': ['console'],
-            'level': GENORA_PROXY_LOG_LEVEL,
+            'level': VDM00138_LOG_LEVEL,
             'propagate': False,
         },
     },

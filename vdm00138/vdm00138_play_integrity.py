@@ -38,6 +38,8 @@ from google.auth.transport.requests import Request as GoogleAuthRequest
 from backend_secrets.conf import cfg, cfg_bool
 from backend_secrets.credentials import service_account_credentials
 
+from .vdm00138_config import cfg_int, pi_value
+
 logger = logging.getLogger(__name__)
 
 PROJECT_KEY = "VDM00138"
@@ -115,13 +117,12 @@ def remediation_for(reason):
 
 def enforcement_mode():
     # Admin row (VDM00138PlayIntegrityConfig) -> cfg() store -> settings default ("enforce" if nothing is set).
-    from .vdm00138_config import pi_value
     mode = str(pi_value("enforcement_mode", "enforce")).strip().lower()
     return mode if mode in ("off", "monitor", "enforce") else "enforce"     # a typo must not switch protection off (as AMG00495)
 
 
 def timestamp_tolerance_seconds():
-    return int(cfg("VDM00138_PLAY_INTEGRITY_TIMESTAMP_TOLERANCE_SECONDS", project_key=PROJECT_KEY, default=300))
+    return cfg_int("VDM00138_PLAY_INTEGRITY_TIMESTAMP_TOLERANCE_SECONDS", 300)
 
 
 def _fail_open():
@@ -140,7 +141,7 @@ def _require_licensed():
 def _daily_decode_ceiling():
     # Global bound on Google decode calls per UTC day, kept just under Google's default quota so a spike
     # cannot exhaust it. 0 disables the breaker.
-    return int(cfg("VDM00138_PLAY_INTEGRITY_DAILY_DECODE_CEILING", project_key=PROJECT_KEY, default=9500))
+    return cfg_int("VDM00138_PLAY_INTEGRITY_DAILY_DECODE_CEILING", 9500)
 
 
 def _decode_budget_available():

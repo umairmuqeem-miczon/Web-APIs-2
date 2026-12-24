@@ -1,4 +1,4 @@
-"""Models shared by every project in genora_proxy."""
+"""Models shared by every project in vdm00138."""
 
 from django.core.cache import cache
 from django.db import models
@@ -60,7 +60,7 @@ class AppAttestKey(models.Model):
 
 class VDM00138PlayIntegrityConfig(models.Model):
     """Runtime-tunable VDM00138 (Video Downloader App - Mesh) Play-Integrity knobs (admin-editable), read by
-    genora_proxy.vdm00138_config.get_vdm00138_pi_config() through a short cache. Same design as LFT00258 and ACD00308 in
+    vdm00138.vdm00138_config.get_vdm00138_pi_config() through a short cache. Same design as LFT00258 and ACD00308 in
     Web-APIs, without the promo fields.
 
     A single row (pk forced to 1). Every field is NULLABLE / blank: a blank field falls back to the cfg() secret

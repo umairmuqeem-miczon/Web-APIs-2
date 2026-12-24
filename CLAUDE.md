@@ -2,7 +2,7 @@
 
 > **Relation to Web-APIs.** This project has the same structure and rules as `C:\Users\user\Desktop\webapis\Web-APIs` ("Web-APIs" below), but its
 > own code, database and settings. Project ids, PRs, commits and `<id>_*.py` files named in these documents live in Web-APIs: read them there,
-> copy into this project, and never edit Web-APIs from here. `genora_proxy/{views,v2_security,v2_quota,v2_views,llm_utils}.py`, `core/`,
+> copy into this project, and never edit Web-APIs from here. The app `vdm00138/` here is Web-APIs' `genora_proxy/`, renamed: its `{views,v2_security,v2_quota,v2_views,llm_utils}.py`, `core/`,
 > `redeem_codes/` and `backend_secrets/` exist in both projects: when a fix to shared code is made in one, tell the user it is needed in the other.
 
 > **Top rule: before you build, find out what the team introduced since the code you would copy, and follow it as written.**
@@ -53,13 +53,13 @@ the files below, read them when the task matches.
 - **Domain and server are not decided yet.** Until they are, `<DOMAIN>` stands for the domain in the docs, `PUBLIC_BASE_URL` in the env
   files sets the Swagger server, and there is no deploy workflow. `CERT_PINNING_*.md` still holds the Web-APIs domain and pins: do not embed it in
   an app document before it is updated for the new domain.
-- Tests: `DATABASE_URL="sqlite:///:memory:" python manage.py test genora_proxy.test_<id>`. All tests pass on the skeleton.
+- Tests: `DATABASE_URL="sqlite:///:memory:" python manage.py test vdm00138.test_<id>`. All tests pass on the skeleton.
 - Local ports differ from Web-APIs so both can run: app 8010 (`APP_PORT`), Postgres 5435 (`DBPORT`).
 - `reserve_v2_usage` needs an explicit `limit=` here (in Web-APIs a missing limit silently used Genora's). There is no shared Play Integrity module:
   each project has its own `<id>_play_integrity.py`, copied from the newest sibling.
 - Live check: `docker compose -f docker-compose.yml up -d` (never `runserver`, never `docker compose config`).
 - **Celery runs scheduled jobs here** (Web-APIs has none): `core/celery.py`, `CELERY_*` and `CELERY_BEAT_SCHEDULE` in settings, tasks in
-  `genora_proxy/tasks.py`, services `celery_worker` and `celery_beat` (run only one beat). A bulk job does one small batch, then queues the next.
+  `vdm00138/tasks.py`, services `celery_worker` and `celery_beat` (run only one beat). A bulk job does one small batch, then queues the next.
 - Provider key variables are named `<ID>_<PROVIDER>_API_KEY`, identical in settings, `.env`, `example.env`, docs and the sheet.
 
 ## New endpoint or project
@@ -75,7 +75,7 @@ patterns and files to touch: `settings.md` section 5. Before calling it done, ru
 
 ## Every change ships with
 1. **Swagger**: `@extend_schema` (tag, summary, examples, real error shapes) on every view; check `python manage.py spectacular`.
-2. **Tests**: `genora_proxy/test_<id>.py`, providers mocked; auth, validation, pass-through, error mapping. A "did not happen" test must be
+2. **Tests**: `vdm00138/test_<id>.py`, providers mocked; auth, validation, pass-through, error mapping. A "did not happen" test must be
    shown to fail once with the fix broken.
 3. **Live check** when asked: real key via process env only; report what was and was not tested.
 4. **Postman collection** and 5. **API doc** (must embed `CERT_PINNING_FOR_APP_DEVS.md` verbatim and link the project's own Swagger tag):

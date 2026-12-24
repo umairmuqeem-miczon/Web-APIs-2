@@ -7,7 +7,7 @@ The default `django.core.cache.backends.redis.RedisCache` raises
 `redis.exceptions.ConnectionError` whenever Redis is unreachable —
 which propagates as a 500 to clients. In multi-app deployments (where
 the cache is used by HMAC nonce protection across every project in
-`genora_proxy`) a transient Redis blip would take the entire API
+`vdm00138`) a transient Redis blip would take the entire API
 down. Not acceptable.
 
 `ResilientRedisCache`:

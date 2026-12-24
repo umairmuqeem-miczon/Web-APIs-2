@@ -1,6 +1,6 @@
 """
 Tests for VDM00138 (Video Downloader App - Mesh, Android): Play Integrity, POST /ai/138/attest and the Audius music routes
-(genora_proxy/vdm00138_*.py and tasks.py).
+(vdm00138/vdm00138_*.py and tasks.py).
 
 Covers the verdicts, attest, failing-device floor and admin config (same tests as LFT00258 in Web-APIs), the bearer and
 signature layer, parameter validation, what is sent to Audius and what never leaves us, the shared 30-day and per-second
@@ -181,7 +181,7 @@ class VerdictTests(TestCase):
         resp = Mock(status_code=200)
         resp.json.return_value = {"tokenPayloadExternal": {"ok": 1}}
         with patch.object(pi, "_access_token", return_value="g-token"), \
-                patch("genora_proxy.vdm00138_play_integrity.requests.post", return_value=resp) as post:
+                patch("vdm00138.vdm00138_play_integrity.requests.post", return_value=resp) as post:
             self.assertEqual(pi.decode_integrity_token("client-token"), {"ok": 1})
         self.assertIn(f"/v1/{PACKAGE}:decodeIntegrityToken", post.call_args.args[0])
         self.assertEqual(post.call_args.kwargs["timeout"], (5, 10))
@@ -602,6 +602,17 @@ class ConfigDeliveredByStoreTests(TestCase):
         self.put(self.NAME + "FAIL_OPEN", "True")
         self.assertTrue(pi._fail_open())
 
+    def test_a_number_that_is_not_a_number_falls_back_and_login_still_works(self):
+        self.deliver_credential()
+        for name, read, default in (("TIMESTAMP_TOLERANCE_SECONDS", pi.timestamp_tolerance_seconds, 300),
+                                    ("DAILY_DECODE_CEILING", pi._daily_decode_ceiling, 9500)):
+            for value in ("", "5 min"):
+                self.put(self.NAME + name, value)
+                self.assertEqual(read(), default)
+                self.assertEqual(self.attest()[0].status_code, 200)
+            self.put(self.NAME + name, " 120 ")
+            self.assertEqual(read(), 120)
+
     def test_a_mistyped_mode_keeps_protection_on(self):
         self.put(self.NAME + "ENFORCEMENT_MODE", "enforced")
         self.assertEqual(pi.enforcement_mode(), "enforce")
@@ -637,7 +648,7 @@ class _Mixin:
 
     def setUp(self):
         cache.clear()
-        patcher = patch("genora_proxy.vdm00138_audius.requests.get", side_effect=lambda *a, **k: _audius())
+        patcher = patch("vdm00138.vdm00138_audius.requests.get", side_effect=lambda *a, **k: _audius())
         self.audius = patcher.start()
         self.addCleanup(patcher.stop)
 
@@ -720,6 +731,21 @@ class AccessTests(_Mixin, TestCase):
         self.assertEqual(self.call("tracks/BBBBB").status_code, 429)
 
 
+@override_settings(**BASE_SETTINGS)
+class RetryAfterTests(_Mixin, TestCase):
+    def test_the_minute_limit_says_60_seconds(self):
+        with override_settings(VDM00138_PER_MINUTE_LIMIT=1):
+            self.call()
+            r = self.call()
+        self.assertEqual((r.status_code, r["Retry-After"]), (429, "60"))
+
+    def test_the_daily_limit_says_the_seconds_to_midnight_utc(self):
+        with override_settings(VDM00138_DAILY_LIMIT=0), \
+                patch("vdm00138.v2_quota.timezone.now", return_value=datetime(2026, 12, 24, 23, 0, 0, tzinfo=dt_timezone.utc)):
+            r = self.call()
+        self.assertEqual((r.status_code, r["Retry-After"]), (429, "3600"))
+
+
 # ─── Requests to Audius ───────────────────────────────────────────────────────
 
 @override_settings(**BASE_SETTINGS)
@@ -784,7 +810,7 @@ class ForwardingTests(_Mixin, TestCase):
         ]
         for fake, path, status, kind in cases:
             self.answer(**fake)
-            with self.assertNoLogs("genora_proxy", "ERROR"):
+            with self.assertNoLogs("vdm00138", "ERROR"):
                 r = self.call(path)
             self.assertEqual((r.status_code, _err(r)["type"]), (status, kind), path)
             self.assertNotIn(SECRET_MARKER.encode(), r.content)
@@ -792,7 +818,7 @@ class ForwardingTests(_Mixin, TestCase):
     def test_network_failures_hide_the_url_and_a_timeout_is_504(self):
         for error, status in ((requests.Timeout("slow"), 504), (requests.ConnectionError(f"https://x/?k={RUN_KEY}"), 502)):
             self.audius.side_effect = error
-            with self.assertLogs("genora_proxy.vdm00138_views", "WARNING") as logs:
+            with self.assertLogs("vdm00138.vdm00138_views", "WARNING") as logs:
                 self.assertEqual(self.call().status_code, status)
             self.assertNotIn(RUN_KEY, "".join(logs.output))
 
@@ -815,7 +841,7 @@ class ForwardingTests(_Mixin, TestCase):
     def test_an_unrecognised_key_is_logged_once(self):
         self.audius.side_effect = lambda *a, **k: MagicMock(**{
             "__enter__.return_value": MagicMock(status_code=200, headers={}, **{"iter_content.return_value": [b'{"data": []}']})})
-        with self.assertLogs("genora_proxy.vdm00138_audius", "WARNING") as logs:
+        with self.assertLogs("vdm00138.vdm00138_audius", "WARNING") as logs:
             self.call(), self.call()
         self.assertEqual(len(logs.output), 1)
 
@@ -1025,6 +1051,22 @@ class RefreshTests(_Mixin, TestCase):
         self.assertEqual(VDM00138SavedAnswer.objects.get(target="high").hits, 9)
         self.assertEqual(self.run_all(), (refresh.DONE, 0))
 
+    def test_an_unexpected_error_on_one_item_does_not_end_the_run(self):
+        self.saved("broken", hits=9)
+        self.saved("good", hits=1)
+        real = audius.save
+
+        def save(query, data, asked=1):
+            if query.target == "broken":
+                raise ValueError("surprise")
+            real(query, data, asked)
+
+        with patch.object(audius, "save", save), self.assertLogs("vdm00138.vdm00138_refresh", "ERROR"):
+            self.assertEqual(self.run_all(), (refresh.DONE, 3))
+        self.assertIn("tracks/good", self.asked())
+        self.assertGreater(VDM00138SavedAnswer.objects.get(target="good").checked_at, refresh.week_start())
+        self.assertEqual(VDM00138SavedAnswer.objects.get(target="broken").payload, {"id": "old"})
+
     def test_an_answer_a_user_got_this_week_is_not_bought_again(self):
         self.saved("fresh", days_old=0)
         with patch.object(refresh, "week_start", return_value=timezone.now() - timedelta(days=2)):
@@ -1168,7 +1210,7 @@ class HostileRequestTests(_Mixin, TestCase):
     @override_settings(VDM00138_DAILY_LIMIT=1)
     def test_an_unexpected_error_is_a_logged_json_500_that_gives_the_unit_back(self):
         self.audius.side_effect = RuntimeError(f"boom {RUN_KEY}")
-        with self.assertLogs("genora_proxy.vdm00138_auth", "ERROR"):
+        with self.assertLogs("vdm00138.vdm00138_auth", "ERROR"):
             r = self.call()
         self.refused(r, 500, "server_error")
         self.assertNotIn(b"boom", r.content)
