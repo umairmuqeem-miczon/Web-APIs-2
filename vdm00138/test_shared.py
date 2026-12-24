@@ -16,11 +16,11 @@ from django.test import RequestFactory, SimpleTestCase, TestCase, override_setti
 
 from core.abuse_guard import AbuseGuardMiddleware
 from generic_apis.middleware import HMACAuthMiddleware
-from genora_proxy import v2_security
-from genora_proxy.models import DeviceUsage
-from genora_proxy.v2_quota import release_v2_usage, reserve_v2_usage
-from genora_proxy.v2_views import _ip_rate_limited
-from genora_proxy.views import SecuredProxyAPIView, gemini_error_response, sse_response, upstream_json_response
+from vdm00138 import v2_security
+from vdm00138.models import DeviceUsage
+from vdm00138.v2_quota import release_v2_usage, reserve_v2_usage
+from vdm00138.v2_views import _ip_rate_limited
+from vdm00138.views import SecuredProxyAPIView, gemini_error_response, sse_response, upstream_json_response
 
 LOCMEM = {"default": {"BACKEND": "django.core.cache.backends.locmem.LocMemCache", "LOCATION": "genora-shared-tests"}}
 HMAC_PAIR = {"API_HMAC_KEY_ID": "test-key", "API_HMAC_SECRET": "test-secret"}

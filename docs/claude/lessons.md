@@ -141,6 +141,11 @@ tests `DailyQuotaTests`, `VideoQuotaTests`, `SyncIsolatesBadPacksTests`; Firebas
 ## 6. Design (added 2026-11-23, AMG00495)
 - **AMG00495 Photo Sings stored the user photo in the Space and needed a scheduled cleanup command; this repo has no scheduler (no Celery, no cron, no scheduler service) and the user does not allow new processes or server resources.** I called the cleanup "a deploy task" instead of designing it out. Rule: before building, check that the design runs on the infrastructure that exists. If it needs a scheduler, a worker or another process, say so first and choose a design without one (do not store temporary data that needs sweeping; use provider-side expiry or none). Never park "needs a scheduler" as an open item.
   (Web-Apis2: the user asked for Celery on 2026-12-23, for VDM00138, so a worker and a beat service exist here. Ask before adding more.)
+- **Web-APIs is the reference for settings here too (user, 2026-12-24).** Keys, package names, Play Integrity values and promo settings come
+  through the `cfg()` store as there. VDM00138 had drifted: `GENORA_TRUSTED_PROXY_COUNT=0` in `example.env` (Web-APIs: 1), no `Retry-After` on
+  the 429s of the music routes, and `int(cfg(...))` instead of a safe `cfg_int` (PR00125), so one bad pushed number broke every login.
+  Rule: after cloning, compare the env values, response headers and `cfg` helpers with Web-APIs. Before proposing a change to shared code or
+  settings, check whether Web-APIs has the same problem and fix it the way it does there, or in both.
 
 ## 7. Async context (added 2026-12-18, realtime consumers cfg migration)
 - **Migrated the realtime websocket consumers' key resolution to `cfg()` (live secret store, a synchronous DB read) inside

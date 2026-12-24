@@ -95,7 +95,9 @@ class VDM00138MusicView(VDM00138BearerAuthMixin, VDM00138JsonErrorsMixin, APIVie
         if isinstance(exc, VDM00138AuthError):
             return backend_error(exc.status, "unauthorized", exc.message, exc.status)
         if isinstance(exc, VDM00138RateLimited):
-            return backend_error(429, "rate_limit_exceeded", str(exc), 429)
+            response = backend_error(429, "rate_limit_exceeded", str(exc), 429)
+            response["Retry-After"] = str(exc.retry_after)
+            return response
         if isinstance(exc, audius.InvalidRequest):
             return backend_error(400, "invalid_request", str(exc), 400)
         if isinstance(exc, audius.UpstreamRejected):
@@ -134,7 +136,7 @@ _RESPONSES = {
     401: OpenApiResponse(OpenApiTypes.OBJECT, description="`unauthorized`: bearer missing or expired, or wrong signature. Attest again and retry once."),
     403: OpenApiResponse(OpenApiTypes.OBJECT, description="`unauthorized`: access revoked."),
     404: OpenApiResponse(OpenApiTypes.OBJECT, description="`not_found`, or `not_streamable` for a track Audius does not let us play."),
-    429: OpenApiResponse(OpenApiTypes.OBJECT, description="`rate_limit_exceeded`: per-minute or daily limit of this install."),
+    429: OpenApiResponse(OpenApiTypes.OBJECT, description="`rate_limit_exceeded`: per-minute or daily limit of this install. See Retry-After."),
     405: OpenApiResponse(OpenApiTypes.OBJECT, description="`method_not_allowed`: only GET is accepted."),
     500: OpenApiResponse(OpenApiTypes.OBJECT, description="`server_error`: unexpected error on our side."),
     502: OpenApiResponse(OpenApiTypes.OBJECT, description="`upstream_unavailable`: Audius failed and there is no saved copy."),

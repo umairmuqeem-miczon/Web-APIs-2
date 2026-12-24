@@ -17,7 +17,7 @@ is recorded). Every other OpenAI error — quota, rate limit, invalid key,
 validation, content policy — is deliberately NOT touched: they are useful
 indicators for us and existing pass-through contracts depend on them.
 
-It imports nothing from genora_proxy, so both apps can use it without a cycle.
+It imports nothing from vdm00138, so both apps can use it without a cycle.
 """
 
 import json

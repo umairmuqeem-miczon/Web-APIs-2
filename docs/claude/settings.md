@@ -33,7 +33,7 @@ account, HMAC pair), do NOT stop at "empty vars, untested". Make everything work
   mutation checks.
 
 ## 3. Running and testing
-- Tests need a DB: `DATABASE_URL="sqlite:///:memory:" python manage.py test genora_proxy.test_<id>`. The whole `genora_proxy` package shows
+- Tests need a DB: `DATABASE_URL="sqlite:///:memory:" python manage.py test vdm00138.test_<id>`. In Web-APIs the whole `genora_proxy` package shows
   15 known pre-existing failures (`tests.py`, `test_kling_test_views.py`, `test_ai_face_aging.py`); don't blame new work.
 - Redis is unreachable outside docker; the cache falls back to LocMem (slow DNS timeouts locally, harmless).
 - All apps share one domain, `<DOMAIN>`. From scripts/curl the live server resets connections unless you send
@@ -61,7 +61,7 @@ design from the requirement and pick the closest auth pattern:
 - Google Play Integrity (attest -> bearer + per-request signature): `genora_proxy/afa00351_*` (with billing), `lat00456_*`, `sesl00347_*`.
 - Apple App Attest: `genora_proxy/iap00467_*`.
 - HMAC: the per-app clones of `SecuredProxyAPIView` (`core.utils.HMACAuthMixin`).
-Always touch: `genora_proxy/<id>_*.py`, `genora_proxy/urls.py`, the `core/settings.py` block, `.env` and `example.env`.
+Always touch: `vdm00138/<id>_*.py`, `vdm00138/urls.py`, the `core/settings.py` block, `.env` and `example.env`.
 
 ## 6. Deliverables per change (detail)
 - **Postman**: `C:\Users\miczon\Documents\postman\<Name>_<ID>.postman_collection.json`, template `AI_Face_Aging_AFA00351.postman_collection.json`

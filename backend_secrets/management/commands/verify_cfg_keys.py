@@ -40,7 +40,7 @@ _CONFIG = re.compile(
     r"ENVIRONMENT|STORE_KEYS|PUSH_SECRET|CACHE_SECONDS"
 )
 # App packages to scan for cfg() calls.
-_SCAN = ["genora_proxy", "generic_apis"]
+_SCAN = ["vdm00138", "generic_apis"]
 
 
 def _is_key(name):

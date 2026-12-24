@@ -1,6 +1,6 @@
 from django.apps import AppConfig
 
 
-class GenoraProxyConfig(AppConfig):
+class Vdm00138Config(AppConfig):
     default_auto_field = 'django.db.models.BigAutoField'
-    name = 'genora_proxy'
+    name = 'vdm00138'

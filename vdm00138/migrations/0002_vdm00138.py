@@ -6,7 +6,7 @@ from django.db import migrations, models
 class Migration(migrations.Migration):
 
     dependencies = [
-        ('genora_proxy', '0001_initial'),
+        ('vdm00138', '0001_initial'),
     ]
 
     operations = [

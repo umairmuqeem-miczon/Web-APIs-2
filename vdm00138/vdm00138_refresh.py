@@ -96,6 +96,9 @@ def _run_locked(done):
         except audius.UpstreamError as exc:
             logger.info("vdm00138 refresh stopped: %s", exc)
             return (UNAVAILABLE if budget.available(budget.REFRESH) or budget.paused() else LIMIT_REACHED), done
+        except Exception:       # one bad item must not end the whole weekly run
+            logger.exception("vdm00138 refresh: unexpected error on a saved %s", row.resource)
+            settled = False
         done += 1
         if not settled:
             failed.append(row.pk)

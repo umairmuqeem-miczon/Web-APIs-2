@@ -9,7 +9,7 @@ class DeviceUsageAdmin(admin.ModelAdmin):
     Admin panel for per-device daily AI usage counters.
 
     Read-only by design — these rows are populated by the metering helpers
-    in genora_proxy/v2_quota.py and shouldn't be hand-edited. If you need
+    in vdm00138/v2_quota.py and shouldn't be hand-edited. If you need
     to reset a user's quota, change reset_date to a day in the past (or just
     delete the row — it will be re-created on the next request).
     """
@@ -62,7 +62,7 @@ class VDM00138PlayIntegrityConfigAdmin(admin.ModelAdmin):
 
     A single row: edit and save; changes take effect within ~a minute (the cache is cleared on save) with no
     redeploy. Leave a field BLANK to use the control-plane / settings default; set 0 to disable a cap (e.g.
-    floor_mint_daily_per_ip=0 turns off the per-IP cap). Read by genora_proxy.vdm00138_config.get_vdm00138_pi_config().
+    floor_mint_daily_per_ip=0 turns off the per-IP cap). Read by vdm00138.vdm00138_config.get_vdm00138_pi_config().
     """
 
     list_display = (

@@ -14,7 +14,7 @@ To revoke a single leaked session token instead of a whole install, use the
 
 from django.core.management.base import BaseCommand, CommandError
 
-from genora_proxy import v2_security as v2
+from vdm00138 import v2_security as v2
 
 
 class Command(BaseCommand):
