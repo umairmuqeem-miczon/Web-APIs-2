@@ -146,6 +146,14 @@ services:
     image: edoburu/pgbouncer:v1.26.1-p0
     environment:
       DB_HOST: postgres
+      # This edoburu image defaults its listener to 5432; force 6432 so it matches
+      # DATABASE_URL (…@pgbouncer:6432) and the `expose` below.
+      LISTEN_PORT: "6432"
+      # Postgres 16 uses scram-sha-256. With the default md5 userlist, pgbouncer
+      # can't derive a scram response ("server login failed: wrong password type").
+      # `plain` stores the plaintext in pgbouncer's userlist (on the isolated
+      # internal network only) so it can scram-authenticate to Postgres.
+      AUTH_TYPE: "plain"
       DB_PORT: "5432"
       DB_USER: postgres
       DB_PASSWORD: ${POSTGRES_PASSWORD}

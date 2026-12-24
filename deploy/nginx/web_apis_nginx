@@ -88,9 +88,10 @@ server {
 # HTTPS :443 — songs.appjiant.com
 # ============================================================================
 server {
-    listen 443 ssl;
-    listen [::]:443 ssl;
-    http2 on;
+    # `listen … ssl http2` (not the newer `http2 on;` directive) for compatibility
+    # with nginx < 1.25.1 — Ubuntu 24.04 ships nginx 1.24.0.
+    listen 443 ssl http2;
+    listen [::]:443 ssl http2;
     server_name songs.appjiant.com;
 
     ssl_certificate     /etc/letsencrypt/live/songs.appjiant.com/fullchain.pem;
