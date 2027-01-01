@@ -376,9 +376,12 @@ ABUSE_GUARD_ALLOW_IPS = env.list('ABUSE_GUARD_ALLOW_IPS', default=[])
 # per 30 days, 10 per second). There is no shared Audius key, so there is no fallback key.
 VDM00138_AUDIUS_API_KEY = env('VDM00138_AUDIUS_API_KEY', default='')
 VDM00138_PROXY_TIMEOUT_SECONDS = env.int('VDM00138_PROXY_TIMEOUT_SECONDS', default=15)
-# Saved copy of Audius answers (served after the limit, refreshed weekly). Keep OFF until Audius has agreed in writing: its
-# API terms allow only session caching.
-VDM00138_STORE_RESPONSES = env.bool('VDM00138_STORE_RESPONSES', default=False)
+# Saved copy of Audius answers (served after the limit, refreshed weekly) and the country catalogue. ON by the project owner's
+# decision (2026-12-31); Audius's API terms allow only session caching unless Audius agrees in writing.
+VDM00138_STORE_RESPONSES = env.bool('VDM00138_STORE_RESPONSES', default=True)
+# MaxMind GeoLite2-Country.mmdb: the user's country for the trending and latest lists. Never commit the file (its license
+# forbids redistribution). Empty or missing = every user gets the global lists.
+VDM00138_GEOIP_DB_PATH = env('VDM00138_GEOIP_DB_PATH', default='')
 VDM00138_FRESH_SECONDS = env.int('VDM00138_FRESH_SECONDS', default=3600)
 # Audius call budget over 30 days: live calls for users, everything together, and the most one weekly refresh may use.
 VDM00138_USER_CALL_LIMIT = env.int('VDM00138_USER_CALL_LIMIT', default=450000)

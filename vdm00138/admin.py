@@ -1,6 +1,6 @@
 from django.contrib import admin
 
-from .models import DeviceUsage, VDM00138DailyCalls, VDM00138PlayIntegrityConfig
+from .models import DeviceUsage, VDM00138Artist, VDM00138DailyCalls, VDM00138PlayIntegrityConfig
 
 
 @admin.register(DeviceUsage)
@@ -99,6 +99,26 @@ class VDM00138DailyCallsAdmin(admin.ModelAdmin):
     list_display = ("day", "user_calls", "refresh_calls")
     ordering = ("-day",)
     list_per_page = 31
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+
+@admin.register(VDM00138Artist)
+class VDM00138ArtistAdmin(admin.ModelAdmin):
+    """Artists with a known country. Read-only: filled by `import_vdm00138_artists`, songs by the weekly refresh."""
+
+    list_display = ("name", "country", "location", "checked_at")
+    list_filter = ("country",)
+    search_fields = ("name", "handle")
+    ordering = ("country", "name")
+    list_per_page = 50
 
     def has_add_permission(self, request):
         return False
