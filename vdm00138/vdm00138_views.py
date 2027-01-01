@@ -182,9 +182,10 @@ _LINKS_NOTE = (
     "`/ai/138/tracks/{id}/stream`."
 )
 _COUNTRY_NOTE = (
-    " The list holds only songs of artists from the user's own country, which the server finds from the IP address: nothing to "
-    "send. It can be short or empty. When the country is unknown, the global Audius list is returned. For a country list "
-    "trending means most played, and `time` has no effect. `stale: true` means the songs missed their weekly refresh."
+    " The list holds songs of artists from the user's own country and from the countries that share its music taste "
+    "(e.g. India and Pakistan see each other's), which the server finds from the IP address: nothing to send. It can be "
+    "short or empty. When the country is unknown, the global Audius list is returned. For a country list trending means "
+    "most played, and `time` has no effect. `stale: true` means the songs missed their weekly refresh."
 )
 _STREAM_NOTE = "`data` is a short-lived signed link to the audio. Never store it. This answer is never a saved copy."
 _SAMPLES = {

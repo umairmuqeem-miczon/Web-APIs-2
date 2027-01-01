@@ -1,5 +1,5 @@
 """
-VDM00138: trending and latest songs of the user's own country.
+VDM00138: trending and latest songs of the user's own country and the countries that share its taste (REGION_GROUPS).
 
 Audius cannot filter by country, so we keep the artists whose country we know and their songs:
 
@@ -7,8 +7,8 @@ Audius cannot filter by country, so we keep the artists whose country we know an
              typed, looked up in data/vdm00138_locations.json (written once by Claude: location text -> country code). An
              artist with no location, or one that is not clearly in one country, is not kept: nothing is guessed.
     refresh  the weekly run (vdm00138_refresh.py) asks for the songs of each artist, one call per artist.
-    serve    COUNTRY_LISTS answer from these tables: only songs of that country, however few. An unknown country, or one whose
-             first songs are not there yet, gives the global Audius list as before.
+    serve    COUNTRY_LISTS answer from these tables: songs of the user's country and of the countries grouped with it in
+             REGION_GROUPS, however few. An unknown country, or one whose group has no songs yet, gives the global Audius list.
 
 Audius has no trending score per country, so trending means most played. Needs VDM00138_STORE_RESPONSES.
 """
@@ -33,6 +33,26 @@ logger = logging.getLogger(__name__)
 # Resource -> order of its country list. Search and every other route stay global.
 COUNTRY_LISTS = {"tracks_trending": "-play_count", "tracks_latest": "-released_at"}
 
+# Countries whose audiences share a taste: a user is served the combined lists of every country in their group (curated
+# clusters, owner decision 2027-01-01). Grouping is symmetric — everyone in a cluster sees everyone else in it — and a
+# country in no cluster is served its own songs only. Edit a cluster to change who shares with whom; nothing else changes
+# (the app keeps calling the same routes). Search and every other route stay global regardless.
+REGION_GROUPS = (
+    frozenset({"IN", "PK"}),                                                                       # India <-> Pakistan only
+    frozenset({"SA", "AE", "EG", "QA", "KW", "BH", "OM", "JO", "LB", "IQ", "SY", "YE", "PS",
+               "MA", "DZ", "TN", "LY", "SD"}),                                                      # Arab / MENA
+    frozenset({"MX", "ES", "AR", "CO", "CL", "PE", "VE", "EC", "BO", "PY", "UY", "GT", "HN",
+               "SV", "NI", "CR", "PA", "DO", "PR"}),                                                # Latin America + Iberia
+    frozenset({"US", "GB", "CA", "AU", "NZ", "IE"}),                                                # Anglosphere
+    frozenset({"BR", "PT", "AO", "MZ"}),                                                            # Lusophone
+)
+_GROUP_BY_COUNTRY = {country: group for group in REGION_GROUPS for country in group}
+
+
+def countries_for(country):
+    """Every country whose songs a user in `country` is served: their whole group, or just themselves."""
+    return sorted(_GROUP_BY_COUNTRY.get(country, {country}))
+
 # How deep the import reads (about 770 calls, once). Measured on 2027-01-01: the 50,000th artist has 12 followers, and the lists
 # hold 99 artists from Pakistan and 130 from Bangladesh.
 TOP_ARTISTS = 50000
@@ -54,7 +74,7 @@ def serve(query, country):
     params = dict(query.params)
     start = int(params.get("offset", 0))
     try:
-        songs = VDM00138Track.objects.filter(country=country)
+        songs = VDM00138Track.objects.filter(country__in=countries_for(country))
         if "genre" in params:
             songs = songs.filter(genre=params["genre"])
         rows = list(songs.order_by(order, "-id").values_list("payload", "checked_at")[
@@ -70,10 +90,11 @@ def serve(query, country):
 
 
 def _still_loading(country):
-    """True while an empty list only means that the first refresh has not reached this country. Asked for empty lists only."""
-    if VDM00138Track.objects.filter(country=country).exists():
+    """True while an empty list only means the first refresh has not reached this country's group yet. Asked for empty lists only."""
+    group = countries_for(country)
+    if VDM00138Track.objects.filter(country__in=group).exists():
         return False
-    return (VDM00138Artist.objects.filter(country=country, checked_at__isnull=True).exists()
+    return (VDM00138Artist.objects.filter(country__in=group, checked_at__isnull=True).exists()
             or not VDM00138Track.objects.exists())
 
 

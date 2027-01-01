@@ -1469,6 +1469,18 @@ class CountryListTests(_Mixin, TestCase):
         self.assertEqual(self.ids(), ["bd"])
         self.audius.assert_not_called()
 
+    def test_india_and_pakistan_share_each_others_songs_but_ungrouped_countries_do_not(self):
+        # IN and PK are one region group: each user is served the other country's songs too, merged and ordered across both.
+        self.fill("art3", "IN", _song("in-top", "art3", plays=500))
+        self.audius.reset_mock()
+        self.country = "PK"
+        self.assertEqual(self.ids(), ["in-top", "old-hit", "rock", "new"])       # a PK user now sees the Indian song
+        self.country = "IN"
+        self.assertEqual(self.ids(), ["in-top", "old-hit", "rock", "new"])       # and an Indian user sees Pakistan's songs
+        self.country = "BD"                                                       # a country in no group stays on its own
+        self.assertEqual(self.ids(), ["bd"])
+        self.audius.assert_not_called()
+
     def test_genre_limit_and_offset_work_inside_the_country(self):
         self.assertEqual(self.ids(query="genre=Pop"), ["old-hit", "new"])
         self.assertEqual(self.ids(query="limit=1&offset=1"), ["rock"])
