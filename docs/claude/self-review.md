@@ -10,6 +10,9 @@ Do it with `git diff main...HEAD`, not from memory. If you can't answer a questi
   Check: `grep -n "requests\.\|\.refresh(" <changed files>`; every hit has `timeout=` or a bounded request class.
 - [ ] **Is the inner timeout smaller than the outer one?** (PR #136: 60 s call inside a 30 s worker = killed worker, 502; PR #87: raising gunicorn to 180 s only makes a hang last longer)
   Check: request-path timeouts < gunicorn `--timeout`. Long timeouts only for background jobs.
+- [ ] **Does the limit cover the whole call?** (VDM00138, PR #2: `timeout=` bounds each wait, not the sum, and `iter_content()` checks the clock only
+  after a full chunk: a 2 s limit took 19.5 s) Check: run it against a local server that sends one byte at a time.
+- [ ] **Is the same lookup asked from the provider again and again, and what happens while the provider is down?** (VDM00138 lyrics, PR #2)
 - [ ] **Does this hold a lock, worker or memory while it waits?** (PR #144, #109: refresh inside `_credentials_lock`; PR #89: `file.read()` of a whole upload)
   Check: network calls outside locks; uploads have a size cap and are streamed, not read whole.
 
@@ -44,6 +47,7 @@ Do it with `git diff main...HEAD`, not from memory. If you can't answer a questi
 - [ ] **What if two requests arrive at once?** (PR #165: waiters gave up after 3 s and each made its own paid call; PR #136: counter expired between `add` and `incr` = ValueError = 500)
   Check: counters wrapped in try/except, waiters wait as long as the first call, otherwise serve the last cached value.
 - [ ] **Can a cached value go stale in a way that matters?** (PR #165: prices stale pre-market)
+- [ ] **What empties this table, and what happens when it is full?** (VDM00138, PR #2: saving stopped for good at 100,000 and waiters queued)
 
 ## 7. Config and defaults
 - [ ] **Did I change only my own lines in `example.env`?** (PR #142: find-and-replace corrupted six lines, would have broken live apps)

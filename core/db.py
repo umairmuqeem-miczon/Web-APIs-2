@@ -55,7 +55,7 @@ _MAINTENANCE_COMMANDS = frozenset({
     "collectstatic", "dbshell", "shell", "shell_plus", "test", "check",
     "runserver",
     # Web-Apis2 project management commands that can run long / in bulk:
-    "refresh_vdm00138_answers", "revoke_v2_install", "purge_redeem_challenges",
+    "refresh_vdm00138_answers", "import_vdm00138_artists", "revoke_v2_install", "purge_redeem_challenges",
     "materialize_backend_secret_files", "rotate_backend_secret_keys", "verify_cfg_keys",
 })
 

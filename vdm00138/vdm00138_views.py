@@ -16,7 +16,6 @@ import logging
 
 from django.http import JsonResponse
 from django.urls import path
-from django.utils import timezone
 from drf_spectacular.types import OpenApiTypes
 from drf_spectacular.utils import OpenApiExample, OpenApiParameter, OpenApiResponse, extend_schema
 from rest_framework.views import APIView
@@ -185,7 +184,7 @@ _LINKS_NOTE = (
 _COUNTRY_NOTE = (
     " The list holds only songs of artists from the user's own country, which the server finds from the IP address: nothing to "
     "send. It can be short or empty. When the country is unknown, the global Audius list is returned. For a country list "
-    "trending means most played, and `time` has no effect."
+    "trending means most played, and `time` has no effect. `stale: true` means the songs missed their weekly refresh."
 )
 _STREAM_NOTE = "`data` is a short-lived signed link to the audio. Never store it. This answer is never a saved copy."
 _SAMPLES = {
@@ -236,8 +235,7 @@ _LYRICS_SAMPLE = {
 
 class VDM00138LyricsView(VDM00138ApiView):
     def result(self, request, target):
-        record = lyrics.find(*lyrics.parse(request.query_params))
-        return audius.Result(record, audius.iso(timezone.now()), False)
+        return lyrics.serve(*lyrics.parse(request.query_params))
 
     @extend_schema(
         tags=[SWAGGER_TAG], operation_id="vdm00138_lyrics", summary="Lyrics of a song",
@@ -245,7 +243,7 @@ class VDM00138LyricsView(VDM00138ApiView):
             "Lyrics from LRCLIB for one song. The record is chosen by the first rule that matches: song name + artist + time, "
             "then song name + time, then song name only. Times match within 3 seconds. `syncedLyrics` (LRC format) and "
             "`plainLyrics` can be null; an instrumental song has `instrumental: true`. 404 when no song has this name. "
-            "Does not count against the daily limit."
+            "`stale: true` means LRCLIB could not be asked and this is our older saved copy. Does not count against the daily limit."
         ),
         parameters=[
             OpenApiParameter("track_name", str, OpenApiParameter.QUERY, required=True, description="Song name (Audius `title`)."),

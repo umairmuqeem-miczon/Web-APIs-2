@@ -5,6 +5,10 @@ LRCLIB answers a search with a list of records. We pick one, by the first rule t
     1. song name, artist and time        2. song name and time        3. song name only
 Names are compared without case and punctuation; times match within DURATION_TOLERANCE seconds.
 
+An answer is saved like an Audius one (vdm00138_audius.answer) and reused for FRESH_SECONDS, so a song costs LRCLIB one lookup.
+After PAUSE_AFTER failures in a row, or a 429, LRCLIB is left alone for PAUSE_SECONDS: users get the saved copy or an
+immediate 503 instead of everybody waiting for the time limit.
+
 At most two searches: with the artist first, and by song name only when that did not give a full match (LRCLIB returns no
 more than 20 records, so for a common title the right artist is often missing from the second list).
 """
@@ -15,8 +19,11 @@ import time
 import unicodedata
 
 from django.conf import settings
+from django.core.cache import cache
 
-from .vdm00138_audius import BROKEN_TEXT, InvalidRequest, UpstreamError, UpstreamRejected, http_get
+from .vdm00138_audius import (
+    BROKEN_TEXT, LYRICS, InvalidRequest, Query, UpstreamError, UpstreamRejected, answer, http_get,
+)
 
 SEARCH_URL = "https://lrclib.net/api/search"
 SERVICE = "LRCLIB"
@@ -24,6 +31,11 @@ USER_AGENT = "MusicAppServer/1.0"           # LRCLIB asks every client to send o
 DURATION_TOLERANCE = 3                      # seconds
 MAX_DURATION = 3600                         # LRCLIB's own limit
 NUMBER_RE = re.compile(r"[0-9]{1,4}(\.[0-9]{1,6})?")
+FRESH_SECONDS = 7 * 86400                   # as the songs of a country list: once a week
+PAUSE_AFTER = 3
+PAUSE_SECONDS = 30                          # the Retry-After of every provider failure
+_PAUSE_KEY = "vdm00138:lrclib:pause"
+_FAILED_KEY = "vdm00138:lrclib:failed"
 FIELDS = ("id", "trackName", "artistName", "albumName", "duration", "instrumental", "plainLyrics", "syncedLyrics")
 PARAMETERS = ("track_name", "artist_name", "duration")
 
@@ -59,7 +71,29 @@ def _same_form(text):
     return " ".join(words) or folded.strip()
 
 
+def _count_failure(refused):
+    """One more failure in a row; enough of them, or a 429 (`refused`), pause all LRCLIB calls."""
+    try:
+        failures = 1 if cache.add(_FAILED_KEY, 1, timeout=PAUSE_SECONDS) else cache.incr(_FAILED_KEY)
+    except ValueError:              # the counter expired between the two calls
+        failures = 1
+    if refused or failures >= PAUSE_AFTER:
+        cache.set(_PAUSE_KEY, 1, timeout=PAUSE_SECONDS)
+
+
 def _search(deadline, **params):
+    if cache.get(_PAUSE_KEY):
+        raise UpstreamError(f"{SERVICE} calls are paused", retry_after=PAUSE_SECONDS, budget_used=True)
+    try:
+        records = _ask_lrclib(deadline, params)
+    except UpstreamError as exc:
+        _count_failure(refused=exc.budget_used)
+        raise
+    cache.delete(_FAILED_KEY)
+    return records
+
+
+def _ask_lrclib(deadline, params):
     left = deadline - time.monotonic()
     if left <= 0:
         raise UpstreamError(f"{SERVICE} answered too slowly", timeout=True)
@@ -115,3 +149,11 @@ def find(track_name, artist_name="", duration=None):
     if record is None:
         raise UpstreamRejected("not_found")
     return {field: record.get(field) for field in FIELDS}
+
+
+def serve(track_name, artist_name="", duration=None):
+    """The answer to one app request: the saved lyrics of this song, else LRCLIB."""
+    query = Query(LYRICS, params=(
+        ("artist_name", " ".join(artist_name.casefold().split())), ("duration", "" if duration is None else f"{duration:g}"),
+        ("track_name", " ".join(track_name.casefold().split()))))
+    return answer(query, lambda: find(track_name, artist_name, duration), FRESH_SECONDS)

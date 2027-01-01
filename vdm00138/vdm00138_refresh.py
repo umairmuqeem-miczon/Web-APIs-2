@@ -4,8 +4,8 @@ VDM00138: the weekly refresh of the saved Audius answers and of the songs of the
 A run belongs to the week that starts on Sunday 03:00 UTC (REFRESH_WEEKDAY / REFRESH_HOUR, also used by the Celery
 schedule). Every answer not checked since then is due, so progress lives in the table: a run that stops half way
 continues where it was, running it twice does nothing extra, and an answer a user already refreshed is not bought again.
-The fixed list goes first, then the artists of vdm00138_catalog.py (the longest unchecked first), then the answers users asked
-for most: those are also renewed when a user asks, the songs of an artist only here.
+The fixed list goes first, then the artists of vdm00138_catalog.py (the longest unchecked first, up to their share of the
+calls), then the answers users asked for most. A finished run drops the answers that are older than audius.KEEP_DAYS.
 
 Each batch stops before calling Audius when the budget is used up (vdm00138_budget.py). One bad item keeps its old copy
 and does not stop the others; when a whole batch fails, Audius is down: nothing is marked and the batch is tried later.
@@ -61,7 +61,7 @@ def _add_fixed_list():
 
 
 def _due_answers(size, pinned):
-    return list(VDM00138SavedAnswer.objects.filter(checked_at__lt=week_start(), pinned=pinned)
+    return list(VDM00138SavedAnswer.objects.filter(checked_at__lt=week_start(), pinned=pinned).exclude(resource=audius.LYRICS)
                 .order_by("-hits", "id").defer("payload")[:size])
 
 
@@ -70,11 +70,13 @@ def _due_artists(size):
                 .order_by(F("checked_at").asc(nulls_first=True), "id")[:size])
 
 
-def _due(size):
-    """The next rows to refresh. One batch may hold answers and artists, so that one bad item does not look like an outage."""
+def _due(size, done):
+    """The next rows to refresh after `done` calls. One batch may hold answers and artists, so that one bad item does not look
+    like an outage."""
     rows = _due_answers(size, pinned=True)
-    if len(rows) < size:
-        rows += _due_artists(size - len(rows))
+    artists_left = len(audius.FIXED_LIST) + catalog.artist_room() - done - len(rows)
+    if len(rows) < size and artists_left > 0:
+        rows += _due_artists(min(size - len(rows), artists_left))
     if len(rows) < size:
         rows += _due_answers(size - len(rows), pinned=False)
     return rows
@@ -85,6 +87,15 @@ def _mark_checked(rows):
         kept = [row.pk for row in rows if isinstance(row, model) and row.pk]
         if kept:
             model.objects.filter(pk__in=kept).update(checked_at=timezone.now())
+
+
+def _drop_old_answers():
+    """Saved answers that no user asked for and no run reached for KEEP_DAYS, in short deletes."""
+    before = timezone.now() - timedelta(days=audius.KEEP_DAYS)
+    dropped = 0
+    while deleted := audius.drop_oldest(before):
+        dropped += deleted
+    logger.info("vdm00138 refresh: dropped %s old answers", dropped)
 
 
 def _refresh_answer(row):
@@ -115,11 +126,10 @@ def _run_locked(done):
     if done == 0:
         _add_fixed_list()
     room = int(getattr(settings, "VDM00138_REFRESH_MAX_CALLS", 9000)) - done
-    if room <= 0:
-        return CAPPED, done
-    rows = _due(min(room, int(getattr(settings, "VDM00138_REFRESH_BATCH", 10))))
+    rows = _due(min(room, int(getattr(settings, "VDM00138_REFRESH_BATCH", 10))), done) if room > 0 else []
     if not rows:
-        return DONE, done
+        _drop_old_answers()
+        return (DONE if room > 0 else CAPPED), done
     failed = []
     for row in rows:
         try:

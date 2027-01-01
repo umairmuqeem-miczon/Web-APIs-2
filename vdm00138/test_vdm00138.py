@@ -8,16 +8,20 @@ budget, the saved copy with its switch, the weekly refresh, the country lists (I
 lyrics lookup. Audius, LRCLIB and Google are always faked: no network.
 """
 
+import gzip
 import hashlib
 import hmac
 import json
 import os
+import socket
 import tempfile
+import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone as dt_timezone
 from io import StringIO
+from itertools import cycle
 from unittest import mock, skipUnless
 from unittest.mock import MagicMock, Mock, patch
 
@@ -645,7 +649,7 @@ def _audius(data=None, status=200, headers=None, raw=None):
         {"data": [TRACK] if data is None else data} if status == 200 else {"code": status, "error": SECRET_MARKER}).encode()
     response = MagicMock(status_code=status, headers={"X-RateLimit-Limit-Month": "500000", **(headers or {})})
     response.__enter__.return_value = response
-    response.iter_content.side_effect = lambda chunk_size: iter([body])
+    response.raw.read1.side_effect = cycle([body, b""])
     return response
 
 
@@ -776,7 +780,7 @@ class ForwardingTests(_Mixin, TestCase):
         self.call("tracks/search", "query=love&limit=5")
         kwargs = self.sent().kwargs
         self.assertEqual(kwargs["headers"]["Authorization"], f"Bearer {RUN_KEY}")
-        self.assertEqual(kwargs["timeout"], (5, 15))
+        self.assertEqual((kwargs["timeout"].connect_timeout, kwargs["timeout"].total), (5, 15))
         self.assertFalse(kwargs["allow_redirects"])
         self.assertEqual(kwargs["params"], [("limit", "5"), ("query", "love")])
 
@@ -848,7 +852,7 @@ class ForwardingTests(_Mixin, TestCase):
 
     def test_an_unrecognised_key_is_logged_once(self):
         self.audius.side_effect = lambda *a, **k: MagicMock(**{
-            "__enter__.return_value": MagicMock(status_code=200, headers={}, **{"iter_content.return_value": [b'{"data": []}']})})
+            "__enter__.return_value": MagicMock(status_code=200, headers={}, **{"raw.read1.side_effect": cycle([b'{"data": []}', b""])})})
         with self.assertLogs("vdm00138.vdm00138_audius", "WARNING") as logs:
             self.call(), self.call()
         self.assertEqual(len(logs.output), 1)
@@ -989,14 +993,35 @@ class SavedCopyTests(_Mixin, TestCase):
             self.call(f"tracks/A{status}")
         self.assertEqual(VDM00138SavedAnswer.objects.count(), 0)
 
-    def test_an_answer_too_big_or_a_full_table_is_served_but_not_saved(self):
+    def test_an_answer_too_big_is_served_but_not_saved(self):
         with patch.object(audius, "MAX_SAVED_BYTES", 10):
             self.body()
         self.assertEqual(VDM00138SavedAnswer.objects.count(), 0)
-        self.body()
-        with patch.object(audius, "MAX_SAVED_ROWS", 1):
+
+    def test_a_full_table_drops_the_answers_nobody_asked_for_the_longest_and_keeps_saving(self):
+        now = timezone.now()
+        VDM00138SavedAnswer.objects.bulk_create(
+            VDM00138SavedAnswer(cache_key=name, resource="track", target=name, payload={}, pinned=name == "fixed",
+                                fetched_at=now, checked_at=now - timedelta(days=days))
+            for name, days in (("fixed", 90), ("oldest", 60), ("older", 50), ("recent", 1)))
+        with patch.object(audius, "MAX_SAVED_ROWS", 4), patch.object(audius, "DROP_ROWS", 2):
             self.body("tracks/latest")
-        self.assertEqual(VDM00138SavedAnswer.objects.count(), 1)
+            self.assertEqual(set(VDM00138SavedAnswer.objects.values_list("target", flat=True)), {"fixed", "recent", ""})
+            with self.assertNumQueries(3):                  # not full: the count, the update that finds nothing, the insert
+                audius.save(audius.Query("track", "next"), {})
+            with self.assertNumQueries(2):                  # the count is reused
+                cache.set(audius.CACHE_PREFIX + "rows", 0)
+                audius.save(audius.Query("track", "last"), {})
+
+    def test_waiters_do_not_queue_behind_each_other_when_the_answer_cannot_be_saved(self):
+        query = audius.Query("tracks_trending")
+        cache.add(audius.CACHE_PREFIX + "lock:" + query.key, 1, timeout=60)      # the next caller already has the lock
+        with patch.object(audius, "MAX_SAVED_BYTES", 10):
+            audius._live_and_save(query, lambda: [TRACK])
+            started = time.monotonic()
+            self.assertFalse(self.body()["stale"])
+        self.assertLess(time.monotonic() - started, 1)
+        self.assertEqual(self.audius.call_count, 1)
 
     def test_a_broken_table_never_breaks_a_live_answer(self):
         with patch.object(VDM00138SavedAnswer.objects, "filter", side_effect=DatabaseError("down")):
@@ -1135,6 +1160,22 @@ class RefreshTests(_Mixin, TestCase):
         with patch.object(audius, "MAX_SAVED_BYTES", 1):
             self.assertEqual(self.run_all(), (refresh.DONE, 2))
 
+    def test_a_finished_run_drops_old_answers_in_short_deletes_and_never_asks_audius_for_lyrics(self):
+        now = timezone.now()
+        VDM00138SavedAnswer.objects.bulk_create(
+            VDM00138SavedAnswer(cache_key=f"{name}{n}", resource=audius.LYRICS, target=name, payload={}, pinned=name == "fixed",
+                                fetched_at=now, checked_at=now - timedelta(days=days))
+            for name, days in (("old", 31), ("kept", 29), ("fixed", 31)) for n in range(5))
+        with patch.object(audius, "DROP_ROWS", 2):
+            self.assertEqual(self.run_all(), (refresh.DONE, 1))
+        self.assertEqual(self.asked(), ["tracks/trending"])
+        self.assertEqual(set(VDM00138SavedAnswer.objects.values_list("target", flat=True)), {"kept", "fixed", ""})
+
+    def test_a_stuck_batch_is_interrupted_before_its_lock_expires(self):
+        task = tasks.refresh_vdm00138_answers
+        self.assertLess(task.soft_time_limit, task.time_limit)
+        self.assertLessEqual(task.time_limit, refresh.LOCK_SECONDS)
+
     def test_two_batches_never_run_at_once(self):
         cache.add(refresh.LOCK_KEY, 1, timeout=60)
         self.assertEqual(refresh.run_batch(), (refresh.BUSY, 0))
@@ -1249,9 +1290,62 @@ class BadAudiusAnswerTests(_Mixin, TestCase):
 
     def test_a_timeout_in_the_middle_of_the_body_is_504(self):
         response = _audius()
-        response.iter_content.side_effect = requests.ConnectionError(ReadTimeoutError(None, None, "Read timed out."))
+        response.raw.read1.side_effect = ReadTimeoutError(None, None, "Read timed out.")
         self.audius.side_effect = lambda *a, **k: response
         self.assertEqual(self.call().status_code, 504)
+
+
+class TimeLimitTests(TestCase):
+    """One limit for the whole call, with the real HTTP library against a real (local) slow server."""
+
+    def serve(self, *steps, headers=b"Content-Length: 40"):
+        """A server that answers one request with `steps`: bytes to send or seconds to wait."""
+        server = socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(server.close)
+
+        def run():
+            connection = server.accept()[0]
+            with connection:
+                connection.recv(65536)
+                try:
+                    for step in (b"HTTP/1.1 200 OK\r\n" + headers + b"\r\n\r\n",) + steps:
+                        time.sleep(step) if isinstance(step, float) else connection.sendall(step)
+                except OSError:             # our side hung up, as it should
+                    pass
+
+        threading.Thread(target=run, daemon=True).start()
+        return f"http://127.0.0.1:{server.getsockname()[1]}/"
+
+    def test_a_body_that_trickles_in_is_cut_at_the_limit(self):
+        for headers in (b"Content-Length: 40", b"Content-Length: 40\r\nConnection: close"):
+            url = self.serve(*(b" ", 0.2) * 40, headers=headers)
+            started = time.monotonic()
+            with self.assertRaises(audius.UpstreamError) as caught:
+                audius.http_get(url, {}, {}, 1)
+            self.assertTrue(caught.exception.timeout)
+            self.assertLess(time.monotonic() - started, 2)
+
+    def test_waiting_and_reading_share_one_limit(self):
+        url = self.serve(b" ", 0.6, b" ", 5.0)
+        started = time.monotonic()
+        with self.assertRaises(audius.UpstreamError) as caught:
+            audius.http_get(url, {}, {}, 1)
+        self.assertTrue(caught.exception.timeout)
+        self.assertLess(time.monotonic() - started, 1.5)
+
+    def test_normal_chunked_and_compressed_answers_are_read_whole_and_a_cut_one_is_an_error(self):
+        body = json.dumps({"data": ["x" * 200_000]}).encode()
+        packed = gzip.compress(body)
+        chunked = b"".join(b"%x\r\n%s\r\n" % (len(part), part) for part in (packed[:50], packed[50:])) + b"0\r\n\r\n"
+        for headers, sent in ((b"Content-Length: %d" % len(body), body),
+                              (b"Content-Encoding: gzip\r\nContent-Length: %d" % len(packed), packed),
+                              (b"Content-Encoding: gzip\r\nTransfer-Encoding: chunked", chunked)):
+            self.assertEqual(audius.http_get(self.serve(sent, headers=headers), {}, {}, 5)[2], body, headers)
+        with self.assertRaises(audius.UpstreamError) as caught:
+            audius.http_get(self.serve(b"half"), {}, {}, 5)
+        self.assertFalse(caught.exception.timeout)
+        with patch.object(audius, "MAX_BODY_BYTES", 1000), self.assertRaises(audius.UpstreamError):
+            audius.http_get(self.serve(packed, headers=b"Content-Encoding: gzip\r\nContent-Length: %d" % len(packed)), {}, {}, 5)
 
 
 # ─── Country lists ────────────────────────────────────────────────────────────
@@ -1408,6 +1502,19 @@ class CountryListTests(_Mixin, TestCase):
         with patch.object(catalog.VDM00138Track.objects, "filter", side_effect=DatabaseError("x")):
             self.assertEqual(self.ids(), ["Zp6ZvE7"])
 
+    def test_a_country_whose_first_songs_are_not_there_yet_gets_the_global_list(self):
+        self.country = "FR"
+        artist = _artist("fr", "FR")
+        self.assertEqual(self.ids(), ["Zp6ZvE7"])
+        VDM00138Artist.objects.filter(pk=artist.pk).update(checked_at=timezone.now())
+        self.assertEqual(self.ids(), [])                    # asked, and there is nothing to play
+
+    def test_songs_that_missed_their_weekly_refresh_are_marked_stale(self):
+        self.assertFalse(self.call().json()["stale"])
+        VDM00138Track.objects.filter(audius_id="rock").update(checked_at=timezone.now() - timedelta(days=9))
+        self.assertTrue(self.call().json()["stale"])
+        self.assertFalse(self.call(query="genre=Pop").json()["stale"])
+
     def test_a_country_list_is_free_and_carries_no_wallet_or_signed_link(self):
         with override_settings(VDM00138_DAILY_LIMIT=1):
             for _ in range(3):
@@ -1447,7 +1554,7 @@ class CountryCatalogTests(_Mixin, TestCase):
     def test_when_there_is_not_room_for_all_every_country_keeps_its_most_followed_artists(self):
         users = [self.user(f"pk{n}", "Lahore, Pakistan", follower_count=100 + n) for n in range(5)]
         users += [self.user("bd0", "Dhaka", follower_count=1)]
-        with override_settings(VDM00138_REFRESH_MAX_CALLS=3 + len(audius.FIXED_LIST)):
+        with override_settings(VDM00138_REFRESH_MAX_CALLS=4 + len(audius.FIXED_LIST)):      # 90% of 4 calls
             catalog.save_artists(users)
         self.assertEqual(set(VDM00138Artist.objects.values_list("audius_id", flat=True)), {"bd0", "pk4", "pk3"})
 
@@ -1505,6 +1612,19 @@ class CountryCatalogTests(_Mixin, TestCase):
         self.assertEqual(asked, ["tracks/trending", "users/never/tracks", "users/seen/tracks", "tracks/asked"])
         self.assertEqual((outcome, done), (refresh.DONE, 4))
 
+    def test_many_artists_leave_calls_for_the_answers_users_asked_for(self):
+        audius.save(audius.Query("track", "asked"), {"id": "x"})
+        VDM00138SavedAnswer.objects.update(checked_at=timezone.now() - timedelta(days=20))
+        for number in range(30):
+            _artist(f"a{number}")
+        with override_settings(VDM00138_REFRESH_MAX_CALLS=11):          # the fixed list, 9 artists, 1 answer
+            outcome, done = refresh.run_batch()
+            while outcome == refresh.MORE:
+                outcome, done = refresh.run_batch(done)
+        asked = [call.args[0].removeprefix(audius.BASE_URL) for call in self.audius.call_args_list]
+        self.assertEqual((outcome, done, asked[-1]), (refresh.CAPPED, 11, "tracks/asked"))
+        self.assertEqual(sum(path.startswith("users/") for path in asked), 9)
+
     def test_a_removed_artist_goes_with_the_songs_and_an_outage_keeps_them(self):
         artist = _artist()
         self.answer([_song("s")])
@@ -1521,7 +1641,7 @@ class CountryCatalogTests(_Mixin, TestCase):
     def test_an_artist_whose_songs_cannot_be_saved_does_not_look_like_an_outage(self):
         _artist()
         self.answer([_song("s")])
-        with patch.object(refresh, "_due", side_effect=refresh._due_artists), \
+        with patch.object(refresh, "_due", side_effect=lambda size, done: refresh._due_artists(size)), \
                 patch.object(catalog.VDM00138Track.objects, "bulk_create", side_effect=DatabaseError("x")):
             self.assertEqual(refresh.run_batch(), (refresh.MORE, 1))
             self.assertEqual(refresh.run_batch(1), (refresh.DONE, 1))
@@ -1606,9 +1726,10 @@ class LyricsTests(_Mixin, TestCase):
         self.audius.assert_not_called()
 
     def test_failures_are_mapped_and_audius_is_neither_charged_nor_paused(self):
-        for status, expected in ((500, 502), (429, 503), (302, 502)):
+        for status, expected in ((500, 502), (302, 502), (429, 503)):
             self.lrclib(status=status)
             self.assertEqual(self.call("lyrics", self.SONG).status_code, expected)
+        cache.clear()                                       # the 429 paused LRCLIB
         self.audius.side_effect = requests.Timeout("https://lrclib.net/secret")
         response = self.call("lyrics", self.SONG)
         self.assertEqual(response.status_code, 504)
@@ -1619,14 +1740,45 @@ class LyricsTests(_Mixin, TestCase):
         self.assertFalse(budget.paused())
         self.assertEqual(self.used(), (0, 0))
 
+    def test_lrclib_is_left_alone_after_three_failures_in_a_row_or_one_429(self):
+        self.lrclib([_record(1)], status=500)
+        self.assertEqual([self.call("lyrics", self.SONG).status_code for _ in range(2)], [502, 502])
+        self.lrclib([_record(1)])
+        self.assertEqual(self.found(), 1)                   # a success starts the count again
+        self.lrclib(status=500)
+        self.assertEqual([self.call("lyrics", self.SONG).status_code for _ in range(3)], [502] * 3)
+        self.audius.reset_mock()
+        response = self.call("lyrics", "track_name=Another")
+        self.assertEqual((response.status_code, response["Retry-After"]), (503, "30"))
+        cache.clear()
+        self.lrclib(status=429)
+        self.assertEqual([self.call("lyrics", self.SONG).status_code for _ in range(2)], [503, 503])
+        self.assertEqual(self.audius.call_count, 1)
+
+    @override_settings(VDM00138_STORE_RESPONSES=True)
+    def test_a_song_is_looked_up_once_a_week_and_the_old_copy_covers_an_outage(self):
+        self.lrclib([], [_record(5, artist="Wrong", duration=300)])
+        self.assertEqual([self.found(), self.found(), self.found("track_name=my++SONG&artist_name=right&duration=200.0")], [5] * 3)
+        self.assertEqual(self.audius.call_count, 2)         # the two searches of the first request
+        VDM00138SavedAnswer.objects.update(fetched_at=timezone.now() - timedelta(days=8))
+        self.lrclib(status=500)
+        self.assertTrue(self.call("lyrics", self.SONG).json()["stale"])
+        self.lrclib([_record(6)])
+        self.assertEqual(self.found(), 6)
+
+    def test_an_unknown_song_is_remembered_for_a_while(self):
+        self.lrclib()
+        self.assertEqual([self.call("lyrics", self.SONG).status_code for _ in range(3)], [404] * 3)
+        self.assertEqual(self.audius.call_count, 2)
+
     def test_the_audius_key_is_not_sent_and_both_searches_share_one_time_limit(self):
         clock = [1000.0]
 
         def slow(url, headers, timeout, **kwargs):
             self.assertEqual(url, lyrics.SEARCH_URL)
             self.assertNotIn("Authorization", headers)
-            waited.append(timeout[1])
-            clock[0] += 10
+            waited.append(timeout.total)
+            clock[0] += 10 if len(waited) == 1 else 4
             return _audius(raw=b"[]")
 
         waited = []

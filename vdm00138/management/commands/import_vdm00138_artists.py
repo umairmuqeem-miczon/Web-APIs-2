@@ -26,7 +26,8 @@ class Command(BaseCommand):
         artists, skipped = {}, 0
         for query in catalog.artist_pages():
             try:
-                artists.update((user["id"], user) for user in self._page(query) if isinstance(user, dict) and user.get("id"))
+                artists.update((user["id"], {field: user.get(field) for field in catalog.ARTIST_FIELDS})
+                               for user in self._page(query) if isinstance(user, dict) and user.get("id"))
             except audius.UpstreamRejected:
                 continue
             except audius.UpstreamError as exc:

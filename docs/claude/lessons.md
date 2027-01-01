@@ -147,6 +147,12 @@ tests `DailyQuotaTests`, `VideoQuotaTests`, `SyncIsolatesBadPacksTests`; Firebas
   Rule: after cloning, compare the env values, response headers and `cfg` helpers with Web-APIs. Before proposing a change to shared code or
   settings, check whether Web-APIs has the same problem and fix it the way it does there, or in both.
 
+- **A timeout was there and a call could still run far past it (VDM00138, review of PR #2, 2027-01-01).** `requests` applies `timeout=` to each wait,
+  and the total was checked only after 256 KB: a 2 s limit held a request for 19.5 s. Lyrics were asked from the provider on every request, and the
+  saved-answers table, switched on by default, had a maximum but nothing that emptied it. Rule: a limit covers the whole call (one deadline
+  for connecting, waiting and reading), proven with a real slow server and not a mock; every saved table ships with what empties it; a
+  provider that is failing is paused, not waited for by every user.
+
 ## 7. Async context (added 2026-12-18, realtime consumers cfg migration)
 - **Migrated the realtime websocket consumers' key resolution to `cfg()` (live secret store, a synchronous DB read) inside
   `resolve_api_key()` — a sync method called from `AsyncWebsocketConsumer.connect()`. Django raised `SynchronousOnlyOperation`
