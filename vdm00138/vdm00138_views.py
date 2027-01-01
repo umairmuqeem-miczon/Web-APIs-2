@@ -230,7 +230,7 @@ def _music_view(name):
 
 _LYRICS_SAMPLE = {
     "id": 1, "trackName": "Song", "artistName": "Artist", "albumName": "Album", "duration": 215.0, "instrumental": False,
-    "plainLyrics": "...", "syncedLyrics": "[00:12.40] ...",
+    "plainLyrics": "...", "syncedLyrics": "[00:12.40] ...", "confident": True,
 }
 
 
@@ -242,8 +242,11 @@ class VDM00138LyricsView(VDM00138ApiView):
         tags=[SWAGGER_TAG], operation_id="vdm00138_lyrics", summary="Lyrics of a song",
         description=(
             "Lyrics from LRCLIB for one song. The record is chosen by the first rule that matches: song name + artist + time, "
-            "then song name + time, then song name only. Times match within 3 seconds. `syncedLyrics` (LRC format) and "
-            "`plainLyrics` can be null; an instrumental song has `instrumental: true`. 404 when no song has this name. "
+            "then song name + artist, song name + time, song name only. Times match within 3 seconds. When no title is the song "
+            "name, a title that stands inside it is accepted (`Singer - Song`). `confident: true` means the artist matches, or "
+            "the title and the time (within 2 seconds) match and at least half of the records with this title (3 or more) agree; "
+            "`false` means the lyrics may belong to another song. `syncedLyrics` (LRC format) and `plainLyrics` can be null; an "
+            "instrumental song has `instrumental: true`. 404 when no song fits the name. "
             "`stale: true` means LRCLIB could not be asked and this is our older saved copy. Does not count against the daily limit."
         ),
         parameters=[

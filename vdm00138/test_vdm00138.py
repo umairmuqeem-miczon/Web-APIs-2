@@ -1677,9 +1677,9 @@ def _record(record_id, track="My Song", artist="Right", duration=200.0, synced="
 class LyricsTests(_Mixin, TestCase):
     SONG = "track_name=My+Song&artist_name=Right&duration=200"
 
-    def lrclib(self, with_artist=(), title_only=(), status=200):
+    def lrclib(self, with_artist=(), title_only=(), status=200, words=()):
         def answer(url, params, **kwargs):
-            records = with_artist if "artist_name" in params else title_only
+            records = with_artist if "artist_name" in params else words if "q" in params else title_only
             return _audius(status=status, raw=json.dumps(list(records)).encode())
         self.audius.side_effect = answer
 
@@ -1688,14 +1688,21 @@ class LyricsTests(_Mixin, TestCase):
         self.assertEqual(response.status_code, 200, response.content)
         return response.json()["data"]["id"]
 
+    def confident(self, query=SONG):
+        return self.call("lyrics", query).json()["data"]["confident"]
+
     def test_name_artist_and_time_win_with_one_search(self):
         self.lrclib([_record(1, duration=260), _record(2, duration=202), _record(3, artist="Wrong")])
         self.assertEqual(self.found(), 2)
         self.assertEqual(self.audius.call_count, 1)
 
-    def test_then_name_and_time_then_the_name_alone(self):
-        self.lrclib([_record(1, duration=260)], [_record(2, artist="Wrong", duration=300), _record(3, artist="Wrong", duration=203)])
-        self.assertEqual(self.found(), 3)
+    def test_then_name_and_artist_then_name_and_time_then_the_name_alone(self):
+        self.lrclib([_record(1, duration=260, synced=None)], [_record(3, artist="Wrong", duration=200)])
+        self.assertEqual(self.found(), 1)
+        self.assertEqual(self.audius.call_count, 1)
+        self.audius.reset_mock()
+        self.lrclib([], [_record(2, artist="Wrong", duration=300), _record(3, artist="Wrong", duration=203)])
+        self.assertEqual(self.found("track_name=My+Song&artist_name=Right&duration=201"), 3)
         self.lrclib([], [_record(4, track="My Song 2"), _record(5, artist="Wrong", duration=300)])
         self.assertEqual(self.found(), 5)
         self.assertEqual(self.audius.call_count, 4)
@@ -1704,9 +1711,54 @@ class LyricsTests(_Mixin, TestCase):
         self.lrclib([], [_record(1, artist="A", duration=203.01), _record(2, artist="B", duration=203, synced=None)])
         self.assertEqual(self.found(), 2)
 
-    def test_inside_the_name_rule_the_right_artist_is_preferred(self):
-        self.lrclib([_record(1, duration=400)], [_record(2, artist="Wrong", duration=210)])
+    def test_every_name_of_a_joint_credit_counts_as_the_artist(self):
+        for sent, credit, same in (
+                ("Right", "Other, Right", True), ("Right", "Other/Right", True), ("Right", "Other feat. RIGHT", True),
+                ("Right & Other", "Right", True), ("AC/DC", "AC/DC", True), ("Right", "Right Said Fred", False),
+                ("Right", "Brandright and Co", False), ("", "Right", False), ("Right", None, False)):
+            self.assertEqual(lyrics._same_artist(lyrics._credit(credit), lyrics._credit(sent)), same, (sent, credit))
+
+    def test_a_song_name_with_the_singer_in_it_is_found_by_its_words(self):
+        name = "track_name=The-Singer-My-Song-Live&artist_name=uploader"
+        self.lrclib(words=[_record(1, track="Song", artist="Other"), _record(2, track="My Song", artist="Other"),
+                           _record(3, track="My Song", artist="Band, The Singer", synced=None), _record(4, track="My Song Two"),
+                           _record(5, track="Singer", artist="The Singer")])
+        self.assertEqual((self.found(name), self.confident(name)), (3, True))
+        self.assertEqual(self.audius.call_args.kwargs["params"], {"q": "the singer my song live"})
+        cache.clear()
+        self.lrclib(words=[_record(1, track="Song", artist="Other"), _record(2, track="My Song", artist="Other")])
+        self.assertEqual((self.found(name), self.confident(name)), (2, False))
+        cache.clear()
+        self.lrclib(words=[_record(1, track="Singer", artist="Singer")])        # one word is not both the title and the artist
+        self.assertEqual((self.found(name), self.confident(name)), (1, False))
+
+    def test_the_word_search_runs_only_without_an_exact_title_and_never_returns_a_title_that_does_not_fit(self):
+        self.lrclib([], [_record(1, artist="Wrong", duration=300)], words=[_record(2)])
         self.assertEqual(self.found(), 1)
+        self.assertEqual(self.audius.call_count, 2)
+        self.lrclib([], [_record(1, track="Song")], words=[_record(2, track="My Song")])        # part of the name is not an exact title
+        self.assertEqual(self.found("track_name=My+Song+Live"), 2)
+        self.lrclib(words=[_record(2, track="My Song Two"), _record(3, track="Son"), _record(4, track=""), _record(5, track=None)])
+        self.assertEqual(self.call("lyrics", "track_name=My+Song+Here").status_code, 404)
+
+    def test_confident_needs_the_artist_or_enough_records_that_agree(self):
+        def wrong(number, duration=200.0, artist="Wrong"):
+            return _record(number, artist=artist, duration=duration)
+
+        for expected, with_artist, title_only in (
+                (True, [_record(1, duration=900)], []),                                             # the artist is enough
+                (True, [], [wrong(1), wrong(2, 300), wrong(3, 400)]),                               # all by the matched artist
+                (True, [], [wrong(1, 202), wrong(2, 300, "B"), wrong(3, 198, "C"), wrong(4, 300, "D")]),        # exactly half
+                (False, [], [wrong(1, 202), wrong(2, 300, "B"), wrong(3, 300, "C")]),               # less than half
+                (False, [], [wrong(1, 202.5), wrong(2, 202.5), wrong(3, 202.5)]),                   # chosen, but over 2 seconds
+                (False, [], [wrong(1), wrong(2)]),                                                  # only two records
+                (False, [], [wrong(1), wrong(1), wrong(2)]),                                        # the same record twice
+                (False, [], [wrong(1), wrong(2), _record(3, track="Other", artist="Wrong")])):      # another title
+            with self.subTest(with_artist=with_artist, title_only=title_only):
+                self.lrclib(with_artist, title_only)
+                self.assertIs(self.confident(), expected)
+        self.lrclib([], [wrong(1), wrong(2), wrong(3)])
+        self.assertIs(self.confident("track_name=My+Song&artist_name=Right"), False)                # no time sent
 
     def test_case_punctuation_and_scripts_are_compared_correctly(self):
         self.lrclib([_record(1, track="MY  song!", artist="right")])
@@ -1722,7 +1774,7 @@ class LyricsTests(_Mixin, TestCase):
 
     def test_the_answer_has_our_fields_only_and_no_match_is_404(self):
         self.lrclib([_record(1)])
-        self.assertEqual(set(self.call("lyrics", self.SONG).json()["data"]), set(lyrics.FIELDS))
+        self.assertEqual(set(self.call("lyrics", self.SONG).json()["data"]), {*lyrics.FIELDS, "confident"})
         self.lrclib([_record(1, track="Another")], ["junk", {}])
         response = self.call("lyrics", self.SONG)
         self.assertEqual((response.status_code, _err(response)["type"]), (404, "not_found"))
@@ -1778,26 +1830,34 @@ class LyricsTests(_Mixin, TestCase):
         self.lrclib([_record(6)])
         self.assertEqual(self.found(), 6)
 
+    @override_settings(VDM00138_STORE_RESPONSES=True)
+    def test_an_answer_saved_under_older_rules_is_not_used(self):
+        with patch.object(lyrics, "RULES_VERSION", "1"):
+            self.lrclib([_record(1)])
+            self.assertEqual(self.found(), 1)
+        self.lrclib([_record(2)])
+        self.assertEqual(self.found(), 2)
+
     def test_an_unknown_song_is_remembered_for_a_while(self):
         self.lrclib()
         self.assertEqual([self.call("lyrics", self.SONG).status_code for _ in range(3)], [404] * 3)
-        self.assertEqual(self.audius.call_count, 2)
+        self.assertEqual(self.audius.call_count, 3)
 
-    def test_the_audius_key_is_not_sent_and_both_searches_share_one_time_limit(self):
+    def test_the_audius_key_is_not_sent_and_all_searches_share_one_time_limit(self):
         clock = [1000.0]
 
         def slow(url, headers, timeout, **kwargs):
             self.assertEqual(url, lyrics.SEARCH_URL)
             self.assertNotIn("Authorization", headers)
             waited.append(timeout.total)
-            clock[0] += 10 if len(waited) == 1 else 4
+            clock[0] += {1: 10, 2: 4}.get(len(waited), 0)
             return _audius(raw=b"[]")
 
         waited = []
         self.audius.side_effect = slow
         with patch("vdm00138.vdm00138_lyrics.time.monotonic", side_effect=lambda: clock[0]):
             self.assertRaises(audius.UpstreamRejected, lyrics.find, "My Song", "Right", 200)
-        self.assertEqual(waited, [15, 5])
+        self.assertEqual(waited, [15, 5, 1])
 
     def test_it_needs_the_bearer_and_respects_the_minute_limit(self):
         self.assertEqual(self.client.get("/ai/138/lyrics?" + self.SONG).status_code, 401)

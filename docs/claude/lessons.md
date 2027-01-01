@@ -147,6 +147,10 @@ tests `DailyQuotaTests`, `VideoQuotaTests`, `SyncIsolatesBadPacksTests`; Firebas
   Rule: after cloning, compare the env values, response headers and `cfg` helpers with Web-APIs. Before proposing a change to shared code or
   settings, check whether Web-APIs has the same problem and fix it the way it does there, or in both.
 
+- **The lyrics match ranked the time above the artist (VDM00138, app developer, 2027-01-01).** "Perfect" by Ed Sheeran with a length that fitted no
+  record of that artist returned another artist's song. QA had already shown the gap and it stayed parked as "not covered by the requirement". Rule: when a match
+  has several signals, test every combination (also "artist right, time wrong") with real data, settle the open ones before release, and
+  tell the client how sure the match is.
 - **A timeout was there and a call could still run far past it (VDM00138, review of PR #2, 2027-01-01).** `requests` applies `timeout=` to each wait,
   and the total was checked only after 256 KB: a 2 s limit held a request for 19.5 s. Lyrics were asked from the provider on every request, and the
   saved-answers table, switched on by default, had a maximum but nothing that emptied it. Rule: a limit covers the whole call (one deadline
