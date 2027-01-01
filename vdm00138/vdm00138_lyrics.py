@@ -2,15 +2,18 @@
 VDM00138: lyrics of one song from LRCLIB (https://lrclib.net, free, no key).
 
 LRCLIB answers a search with a list of records. We pick one, by the first rule that matches:
-    1. song name, artist and time        2. song name and time        3. song name only
-Names are compared without case and punctuation; times match within DURATION_TOLERANCE seconds.
+    1. song name, artist and time    2. song name and artist    3. song name and time    4. song name only
+Names are compared without case and punctuation; times match within DURATION_TOLERANCE seconds; in a joint credit ("A, B feat. C")
+every name counts. When no title is the song name, a search by its words accepts a title that stands inside it ("Singer - Song").
+
+`confident` tells the app whether to trust the match: the artist matches, or enough records agree (_is_agreed).
 
 An answer is saved like an Audius one (vdm00138_audius.answer) and reused for FRESH_SECONDS, so a song costs LRCLIB one lookup.
 After PAUSE_AFTER failures in a row, or a 429, LRCLIB is left alone for PAUSE_SECONDS: users get the saved copy or an
 immediate 503 instead of everybody waiting for the time limit.
 
-At most two searches: with the artist first, and by song name only when that did not give a full match (LRCLIB returns no
-more than 20 records, so for a common title the right artist is often missing from the second list).
+At most three searches inside one time limit: with the artist, by song name when that did not find the artist (LRCLIB returns no
+more than 20 records, so for a common title the right artist is often missing from this list), and by words when no title fits.
 """
 
 import json
@@ -29,8 +32,12 @@ SEARCH_URL = "https://lrclib.net/api/search"
 SERVICE = "LRCLIB"
 USER_AGENT = "MusicAppServer/1.0"           # LRCLIB asks every client to send one
 DURATION_TOLERANCE = 3                      # seconds
+AGREED_SECONDS = 2                          # with AGREED_RECORDS: the app team's rule for `confident`
+AGREED_RECORDS = 3
 MAX_DURATION = 3600                         # LRCLIB's own limit
 NUMBER_RE = re.compile(r"[0-9]{1,4}(\.[0-9]{1,6})?")
+CREDIT_RE = re.compile(r"[,/&;+]|\b(?:feat|ft|featuring|and)\b", re.IGNORECASE)
+RULES_VERSION = "2"                         # raise it when the choice or the fields change: answers saved before are not used again
 FRESH_SECONDS = 7 * 86400                   # as the songs of a country list: once a week
 PAUSE_AFTER = 3
 PAUSE_SECONDS = 30                          # the Retry-After of every provider failure
@@ -118,42 +125,79 @@ def _time_gap(record, duration):
     return abs(length - duration)
 
 
-def _best(records, track_name, artist_name, duration):
-    """(rule, record) of the best record, or (0, None). The lower the rule number, the better the match."""
-    title, artist = _same_form(track_name), _same_form(artist_name)
+def _credit(artist_name):
+    """An artist credit as (the whole credit, the names in it): "A, B feat. C" -> ("a b feat c", {that, "a", "b", "c"})."""
+    text = str(artist_name or "")
+    whole = _same_form(text)
+    return whole, {whole, *map(_same_form, CREDIT_RE.split(text))} - {""}
+
+
+def _same_artist(first, second):
+    """Whether two credits are the same, or one of them is a name inside the other."""
+    return first[0] in second[1] or second[0] in first[1]
+
+
+def _has_words(text, words):
+    return f" {words} " in f" {text} "
+
+
+def _best(records, track_name, artist_name, duration, by_words=False):
+    """(the best record, whether its artist matches), or (None, False).
+
+    With `by_words` a record fits when its full title stands inside the song name we were sent; its artist matches also when it
+    stands in the rest of that name ("Singer - Song")."""
+    sent, artist = _same_form(track_name), _credit(artist_name)
     ranked = []
     for position, record in enumerate(records):
         has_lyrics = record.get("plainLyrics") or record.get("syncedLyrics") or record.get("instrumental")
-        if not has_lyrics or _same_form(record.get("trackName")) != title:
+        title = _same_form(record.get("trackName"))
+        if not has_lyrics or not title or not (title == sent or by_words and _has_words(sent, title)):
             continue
-        same_artist = bool(artist) and _same_form(record.get("artistName")) == artist
+        credit = _credit(record.get("artistName"))
+        rest = f" {sent} ".replace(f" {title} ", " ", 1).strip()
+        artist_matches = _same_artist(credit, artist) or any(_has_words(rest, name) for name in credit[1])
         gap = _time_gap(record, duration)
-        same_time = gap <= DURATION_TOLERANCE
-        rule = 1 if same_artist and same_time else 2 if same_time else 3
-        # Inside one rule: the right artist, then lyrics with times, then the closest length, then LRCLIB's own order.
-        ranked.append((rule, not same_artist, not record.get("syncedLyrics"), gap, position, record))
+        # The artist, the longest title, the time, then lyrics with times, the closest length and LRCLIB's own order.
+        ranked.append((not artist_matches, -len(title), gap > DURATION_TOLERANCE, not record.get("syncedLyrics"), gap, position))
     if not ranked:
-        return 0, None
-    best = min(ranked, key=lambda entry: entry[:5])
-    return best[0], best[5]
+        return None, False
+    best = min(ranked)
+    return records[best[-1]], not best[0]
+
+
+def _is_agreed(record, records, duration):
+    """Whether enough records back a match whose artist is not the one we were sent (often the name of the uploader)."""
+    if _time_gap(record, duration) > AGREED_SECONDS:
+        return False
+    title, credit = _same_form(record.get("trackName")), _credit(record.get("artistName"))
+    same_title = [other for other in {other.get("id"): other for other in records}.values()     # two searches can overlap
+                  if _same_form(other.get("trackName")) == title]
+    agreeing = sum(_time_gap(other, duration) <= AGREED_SECONDS or _same_artist(_credit(other.get("artistName")), credit)
+                   for other in same_title)
+    return len(same_title) >= AGREED_RECORDS and agreeing * 2 >= len(same_title)
 
 
 def find(track_name, artist_name="", duration=None):
     """The lyrics record for this song. UpstreamRejected("not_found") when LRCLIB has no song of this name."""
     deadline = time.monotonic() + int(getattr(settings, "VDM00138_PROXY_TIMEOUT_SECONDS", 15))
     records = _search(deadline, track_name=track_name, artist_name=artist_name) if artist_name else []
-    rule, record = _best(records, track_name, artist_name, duration)
-    if rule != 1:
+    record, artist_matches = _best(records, track_name, artist_name, duration)
+    if not artist_matches:
         records += _search(deadline, track_name=track_name)
-        _, record = _best(records, track_name, artist_name, duration)
+        record, artist_matches = _best(records, track_name, artist_name, duration)
+    if record is None:
+        records = _search(deadline, q=_same_form(track_name))
+        record, artist_matches = _best(records, track_name, artist_name, duration, by_words=True)
     if record is None:
         raise UpstreamRejected("not_found")
-    return {field: record.get(field) for field in FIELDS}
+    return {**{field: record.get(field) for field in FIELDS},
+            "confident": artist_matches or _is_agreed(record, records, duration)}
 
 
 def serve(track_name, artist_name="", duration=None):
     """The answer to one app request: the saved lyrics of this song, else LRCLIB."""
     query = Query(LYRICS, params=(
+        ("rules", RULES_VERSION),
         ("artist_name", " ".join(artist_name.casefold().split())), ("duration", "" if duration is None else f"{duration:g}"),
         ("track_name", " ".join(track_name.casefold().split()))))
     return answer(query, lambda: find(track_name, artist_name, duration), FRESH_SECONDS)
