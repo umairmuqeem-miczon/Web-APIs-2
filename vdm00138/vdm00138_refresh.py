@@ -1,10 +1,11 @@
 """
-VDM00138: the weekly refresh of the saved Audius answers, in small batches.
+VDM00138: the weekly refresh of the saved Audius answers and of the songs of the country artists, in small batches.
 
 A run belongs to the week that starts on Sunday 03:00 UTC (REFRESH_WEEKDAY / REFRESH_HOUR, also used by the Celery
 schedule). Every answer not checked since then is due, so progress lives in the table: a run that stops half way
 continues where it was, running it twice does nothing extra, and an answer a user already refreshed is not bought again.
-The fixed list goes first, then the answers users asked for most.
+The fixed list goes first, then the artists of vdm00138_catalog.py (the longest unchecked first), then the answers users asked
+for most: those are also renewed when a user asks, the songs of an artist only here.
 
 Each batch stops before calling Audius when the budget is used up (vdm00138_budget.py). One bad item keeps its old copy
 and does not stop the others; when a whole batch fails, Audius is down: nothing is marked and the batch is tried later.
@@ -15,11 +16,13 @@ from datetime import timedelta
 
 from django.conf import settings
 from django.core.cache import cache
+from django.db.models import F, Q
 from django.utils import timezone
 
 from . import vdm00138_audius as audius
 from . import vdm00138_budget as budget
-from .models import VDM00138SavedAnswer
+from . import vdm00138_catalog as catalog
+from .models import VDM00138Artist, VDM00138SavedAnswer
 
 logger = logging.getLogger(__name__)
 
@@ -57,25 +60,53 @@ def _add_fixed_list():
     VDM00138SavedAnswer.objects.filter(cache_key__in=[q.key for q in queries], pinned=False).update(pinned=True)
 
 
+def _due_answers(size, pinned):
+    return list(VDM00138SavedAnswer.objects.filter(checked_at__lt=week_start(), pinned=pinned)
+                .order_by("-hits", "id").defer("payload")[:size])
+
+
+def _due_artists(size):
+    return list(VDM00138Artist.objects.filter(Q(checked_at__isnull=True) | Q(checked_at__lt=week_start()))
+                .order_by(F("checked_at").asc(nulls_first=True), "id")[:size])
+
+
 def _due(size):
-    return list(VDM00138SavedAnswer.objects.filter(checked_at__lt=week_start())
-                .order_by("-pinned", "-hits", "id").defer("payload")[:size])
+    """The next rows to refresh. One batch may hold answers and artists, so that one bad item does not look like an outage."""
+    rows = _due_answers(size, pinned=True)
+    if len(rows) < size:
+        rows += _due_artists(size - len(rows))
+    if len(rows) < size:
+        rows += _due_answers(size - len(rows), pinned=False)
+    return rows
+
+
+def _mark_checked(rows):
+    for model in (VDM00138SavedAnswer, VDM00138Artist):
+        kept = [row.pk for row in rows if isinstance(row, model) and row.pk]
+        if kept:
+            model.objects.filter(pk__in=kept).update(checked_at=timezone.now())
+
+
+def _refresh_answer(row):
+    query = audius.Query(row.resource, row.target, tuple(tuple(pair) for pair in row.params))
+    audius.save(query, audius.fetch(query, kind=budget.REFRESH), asked=0)
 
 
 def _refresh_one(row):
     """True when Audius answered (new copy, or a refusal: a fixed-list row then keeps its old copy, any other row is
     deleted), False when Audius failed."""
-    query = audius.Query(row.resource, row.target, tuple(tuple(pair) for pair in row.params))
+    is_artist = isinstance(row, VDM00138Artist)
+    kind = "artist" if is_artist else row.resource
     try:
-        audius.save(query, audius.fetch(query, kind=budget.REFRESH), asked=0)
+        catalog.refresh_songs(row) if is_artist else _refresh_answer(row)
     except audius.UpstreamRejected as exc:
-        logger.info("vdm00138 refresh: Audius refused a saved %s (%s)", row.resource, exc.kind)
-        if not row.pinned:
+        logger.info("vdm00138 refresh: Audius refused a saved %s (%s)", kind, exc.kind)
+        if is_artist or not row.pinned:
             row.delete()
     except audius.UpstreamError as exc:
         if exc.budget_used:
             raise
-        logger.warning("vdm00138 refresh: %s not refreshed (%s)", row.resource, exc)
+        logger.warning("vdm00138 refresh: %s not refreshed (%s)", kind, exc)
         return False
     return True
 
@@ -97,15 +128,15 @@ def _run_locked(done):
             logger.info("vdm00138 refresh stopped: %s", exc)
             return (UNAVAILABLE if budget.available(budget.REFRESH) or budget.paused() else LIMIT_REACHED), done
         except Exception:       # one bad item must not end the whole weekly run
-            logger.exception("vdm00138 refresh: unexpected error on a saved %s", row.resource)
+            logger.exception("vdm00138 refresh: unexpected error on a saved %s", type(row).__name__)
             settled = False
         done += 1
         if not settled:
-            failed.append(row.pk)
+            failed.append(row)
     if len(failed) == len(rows):
         return UNAVAILABLE, done
     # Every row of the batch, not only the failed ones: an answer that could not be saved must not stay due for ever.
-    VDM00138SavedAnswer.objects.filter(pk__in=[row.pk for row in rows if row.pk]).update(checked_at=timezone.now())
+    _mark_checked(rows)
     return MORE, done
 
 

@@ -4,8 +4,8 @@ Audius).
 
   * Only the public music reads in RESOURCES can be asked for, every parameter is validated, and a user id is never
     passed on: no writes, no personal data. Wallet and balance fields are removed from every answer.
-  * Saved copy (VDM00138_STORE_RESPONSES, default OFF: Audius's API terms allow only session caching, so it is switched on
-    once Audius has agreed in writing):
+  * Saved copy (VDM00138_STORE_RESPONSES, ON by the project owner's decision of 2026-12-31; Audius's API terms allow only
+    session caching unless Audius agrees in writing):
       ON   each answer is kept in VDM00138SavedAnswer. It is served as is for VDM00138_FRESH_SECONDS; after that Audius is
            asked again. When Audius cannot be asked (budget used up, 429, outage) the saved answer is served with
            `stale: true`. Identical requests arriving together make ONE Audius call.
@@ -261,15 +261,32 @@ def _upstream_params(query):
     return pairs
 
 
-def _read_body(response, deadline):
+def _read_body(response, deadline, service):
     body = bytearray()
     for chunk in response.iter_content(chunk_size=256 * 1024):
         body.extend(chunk)
         if len(body) > MAX_BODY_BYTES:
-            raise UpstreamError("Audius answer is too large")
+            raise UpstreamError(f"{service} answer is too large")
         if time.monotonic() > deadline:
-            raise UpstreamError("Audius answered too slowly", timeout=True)
+            raise UpstreamError(f"{service} answered too slowly", timeout=True)
     return bytes(body)
+
+
+def http_get(url, params, headers, read_timeout, service="Audius"):
+    """One bounded GET (time and size) -> (status, headers, body). Every network failure is an UpstreamError without the URL."""
+    try:
+        with requests.get(
+            url, params=params, headers=headers, timeout=(CONNECT_TIMEOUT, read_timeout), stream=True,
+            allow_redirects=False,
+        ) as response:
+            body = _read_body(response, time.monotonic() + read_timeout, service)
+            return response.status_code, response.headers, body
+    except requests.Timeout:
+        raise UpstreamError(f"{service} timed out", timeout=True)
+    except requests.RequestException as exc:
+        # A read timeout in the middle of the body arrives as a ConnectionError that wraps it.
+        timed_out = bool(exc.args) and isinstance(exc.args[0], ReadTimeoutError)
+        raise UpstreamError(f"{service} unreachable ({type(exc).__name__})", timeout=timed_out)
 
 
 def _raise_for_status(status, headers, name):
@@ -312,21 +329,11 @@ def _call(query):
     api_key = _api_key()
     if not api_key:
         raise UpstreamError("VDM00138_AUDIUS_API_KEY is not configured")
-    read_timeout = _int_setting("VDM00138_PROXY_TIMEOUT_SECONDS", 15)
-    try:
-        with requests.get(
-            BASE_URL + query.resource.path.format(target=query.target), params=_upstream_params(query),
-            headers={"Authorization": f"Bearer {api_key}", "Accept": "application/json"},
-            timeout=(CONNECT_TIMEOUT, read_timeout), stream=True, allow_redirects=False,
-        ) as response:
-            body = _read_body(response, time.monotonic() + read_timeout)
-            status, headers = response.status_code, response.headers
-    except requests.Timeout:
-        raise UpstreamError("Audius timed out", timeout=True)
-    except requests.RequestException as exc:
-        # A read timeout in the middle of the body arrives as a ConnectionError that wraps it.
-        timed_out = bool(exc.args) and isinstance(exc.args[0], ReadTimeoutError)
-        raise UpstreamError(f"Audius unreachable ({type(exc).__name__})", timeout=timed_out)
+    status, headers, body = http_get(
+        BASE_URL + query.resource.path.format(target=query.target), _upstream_params(query),
+        {"Authorization": f"Bearer {api_key}", "Accept": "application/json"},
+        _int_setting("VDM00138_PROXY_TIMEOUT_SECONDS", 15),
+    )
     _raise_for_status(status, headers, query.name)
     if "X-RateLimit-Limit-Month" not in headers and cache.add(CACHE_PREFIX + "key-warning", 1, timeout=3600):
         logger.warning("vdm00138: Audius did not recognise VDM00138_AUDIUS_API_KEY (no monthly limit in its answer)")
@@ -371,7 +378,7 @@ def clean(value, drop_links=False):
     }
 
 
-def _iso(moment):
+def iso(moment):
     return moment.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
@@ -386,7 +393,7 @@ def _saved(query, fresh_only=False):
     except DatabaseError:
         logger.exception("vdm00138: could not read a saved answer")
         return None
-    return Result(row[0], _iso(row[1]), not fresh_only) if row else None
+    return Result(row[0], iso(row[1]), not fresh_only) if row else None
 
 
 def save(query, data, asked=1):
@@ -431,13 +438,13 @@ def _fetch_for_user(query, meter):
 
 
 def _live(query, meter):
-    return Result(clean(_fetch_for_user(query, meter)), _iso(timezone.now()), False)
+    return Result(clean(_fetch_for_user(query, meter)), iso(timezone.now()), False)
 
 
 def _live_and_save(query, meter):
     data = _fetch_for_user(query, meter)
     save(query, data)
-    return Result(clean(data), _iso(timezone.now()), False)
+    return Result(clean(data), iso(timezone.now()), False)
 
 
 def _raise_shared_failure(query):

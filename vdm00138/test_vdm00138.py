@@ -4,12 +4,14 @@ Tests for VDM00138 (Video Downloader App - Mesh, Android): Play Integrity, POST 
 
 Covers the verdicts, attest, failing-device floor and admin config (same tests as LFT00258 in Web-APIs), the bearer and
 signature layer, parameter validation, what is sent to Audius and what never leaves us, the shared 30-day and per-second
-budget, the saved copy with its switch, and the weekly refresh. Audius and Google are always faked: no network.
+budget, the saved copy with its switch, the weekly refresh, the country lists (IP -> country -> songs of its artists) and the
+lyrics lookup. Audius, LRCLIB and Google are always faked: no network.
 """
 
 import hashlib
 import hmac
 import json
+import os
 import tempfile
 import time
 import uuid
@@ -23,7 +25,7 @@ import requests
 from celery.schedules import crontab
 from django.conf import settings
 from django.core.cache import cache
-from django.core.management import call_command
+from django.core.management import CommandError, call_command
 from django.db import DatabaseError, connection
 from django.test import RequestFactory, TestCase, TransactionTestCase
 from django.test.utils import override_settings
@@ -38,11 +40,16 @@ from . import v2_security as v2
 from . import vdm00138_audius as audius
 from . import vdm00138_auth as auth
 from . import vdm00138_budget as budget
+from . import vdm00138_catalog as catalog
 from . import vdm00138_config
 from . import vdm00138_floor
+from . import vdm00138_geo as geo
+from . import vdm00138_lyrics as lyrics
 from . import vdm00138_play_integrity as pi
 from . import vdm00138_refresh as refresh
-from .models import VDM00138DailyCalls, VDM00138PlayIntegrityConfig, VDM00138SavedAnswer
+from .models import (
+    VDM00138Artist, VDM00138DailyCalls, VDM00138PlayIntegrityConfig, VDM00138SavedAnswer, VDM00138Track,
+)
 from .vdm00138_attest_views import VDM00138AttestView
 from .vdm00138_views import ROUTES
 
@@ -57,6 +64,7 @@ BASE_SETTINGS = dict(
     VDM00138_PROXY_TIMEOUT_SECONDS=15,
     VDM00138_STORE_RESPONSES=False,
     VDM00138_FRESH_SECONDS=3600,
+    VDM00138_GEOIP_DB_PATH="",
     VDM00138_USER_CALL_LIMIT=450000,
     VDM00138_TOTAL_CALL_LIMIT=495000,
     VDM00138_REFRESH_MAX_CALLS=9000,
@@ -1246,10 +1254,398 @@ class BadAudiusAnswerTests(_Mixin, TestCase):
         self.assertEqual(self.call().status_code, 504)
 
 
+# ─── Country lists ────────────────────────────────────────────────────────────
+
+def _mmdb(iso_code):
+    """A real, minimal GeoLite2-Country file that knows one network: 1.0.0.0/8 -> `iso_code` (MaxMind DB format 2.0)."""
+    def encode(value):
+        if isinstance(value, dict):
+            return bytes([7 << 5 | len(value)]) + b"".join(encode(k) + encode(v) for k, v in value.items())
+        if isinstance(value, list):
+            return bytes([len(value), 11 - 7]) + b"".join(map(encode, value))
+        if isinstance(value, str):
+            return bytes([2 << 5 | len(value)]) + value.encode()
+        kind, number = value                                                # 5: uint16, 6: uint32, 9: uint64
+        raw = number.to_bytes((number.bit_length() + 7) // 8, "big")
+        return (bytes([len(raw), kind - 7]) if kind > 7 else bytes([kind << 5 | len(raw)])) + raw
+
+    nodes = 8
+    tree = b""
+    for depth, bit in enumerate(f"{1:08b}"):
+        records = [nodes, nodes]                                            # "not found"
+        records[int(bit)] = depth + 1 if depth + 1 < nodes else nodes + 16  # the next node, then the first data record
+        tree += b"".join(record.to_bytes(3, "big") for record in records)
+    metadata = {"node_count": (6, nodes), "record_size": (5, 24), "ip_version": (5, 4),
+                "database_type": "GeoLite2-Country", "languages": ["en"], "binary_format_major_version": (5, 2),
+                "binary_format_minor_version": (5, 0), "build_epoch": (9, 1), "description": {"en": "test"}}
+    return tree + bytes(16) + encode({"country": {"iso_code": iso_code}}) + b"\xab\xcd\xefMaxMind.com" + encode(metadata)
+
+
+@override_settings(**BASE_SETTINGS)
+class CountryOfRequestTests(TestCase):
+    """The real geoip2 library on a real (tiny) file."""
+
+    def setUp(self):
+        cache.clear()
+        folder = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(folder.cleanup)
+        self.path = os.path.join(folder.name, "GeoLite2-Country.mmdb")
+        self.write("PK")
+        reset = patch.object(geo, "_opened", (None, None))
+        reset.start()
+        self.addCleanup(reset.stop)
+
+    def write(self, iso_code):
+        with open(self.path + ".new", "wb") as file:
+            file.write(_mmdb(iso_code))
+        os.replace(self.path + ".new", self.path)
+
+    def country(self, path=None, **headers):
+        with override_settings(VDM00138_GEOIP_DB_PATH=self.path if path is None else path):
+            return geo.country_of(RequestFactory().get("/", **headers))
+
+    def test_the_address_set_by_nginx_decides_and_a_forged_forwarded_header_does_not(self):
+        self.assertEqual(self.country(HTTP_X_REAL_IP="1.2.3.4"), "PK")
+        self.assertEqual(self.country(HTTP_X_REAL_IP="9.9.9.9", HTTP_X_FORWARDED_FOR="1.2.3.4"), "")
+
+    def test_a_private_unknown_or_malformed_address_has_no_country(self):
+        for address in ("127.0.0.1", "10.0.0.5", "9.9.9.9", "2001:db8::1", "not-an-ip"):
+            self.assertEqual(self.country(HTTP_X_REAL_IP=address), "", address)
+
+    def test_a_missing_or_broken_file_has_no_country_and_is_logged_once(self):
+        broken = self.path + ".broken"
+        with open(broken, "wb") as file:
+            file.write(b"not a database")
+        for path in ("", self.path + ".missing", broken):
+            cache.clear()
+            with self.assertLogs("vdm00138.vdm00138_geo", "ERROR") as logs:
+                self.assertEqual([self.country(path, HTTP_X_REAL_IP="1.2.3.4") for _ in range(3)], [""] * 3)
+            self.assertEqual(len(logs.output), 1)
+
+    def test_the_file_is_opened_once_and_again_only_when_it_is_replaced(self):
+        with patch.object(geo.geoip2.database, "Reader", wraps=geo.geoip2.database.Reader) as reader:
+            self.country(HTTP_X_REAL_IP="1.2.3.4")
+            self.country(HTTP_X_REAL_IP="1.2.3.4")
+            self.assertEqual(reader.call_count, 1)
+            if os.name == "nt":
+                self.skipTest("Windows does not replace a file that is open")
+            self.write("BD")
+            os.utime(self.path, ns=(1, 1))
+            self.assertEqual(self.country(HTTP_X_REAL_IP="1.2.3.4"), "BD")
+            self.assertEqual(reader.call_count, 2)
+
+
+def _song(song_id, artist="art1", genre="Pop", plays=1, released="2026-12-01T00:00:00Z", **extra):
+    return {"id": song_id, "title": song_id, "genre": genre, "play_count": plays, "release_date": released,
+            "access": {"stream": True}, "stream": {"url": "https://node.example/x"},
+            "user": {"id": artist, "erc_wallet": "0xabc"}, **extra}
+
+
+def _artist(audius_id="art1", country="PK", **extra):
+    return VDM00138Artist.objects.create(audius_id=audius_id, name=audius_id, country=country, **extra)
+
+
+@override_settings(**{**BASE_SETTINGS, "VDM00138_STORE_RESPONSES": True})
+class CountryListTests(_Mixin, TestCase):
+    def setUp(self):
+        super().setUp()
+        lookup = patch.object(geo, "country_of", side_effect=lambda request: self.country)
+        self.lookup = lookup.start()
+        self.addCleanup(lookup.stop)
+        self.country = "PK"
+        self.fill("art1", "PK", _song("old-hit", plays=90, released="2026-01-01T00:00:00Z"),
+                  _song("new", plays=5, released="2026-12-30T00:00:00Z"), _song("rock", genre="Rock", plays=50))
+        self.fill("art2", "BD", _song("bd", "art2", plays=999, released="2026-12-31T00:00:00Z"))
+        self.audius.reset_mock()
+
+    def fill(self, audius_id, country, *songs):
+        self.answer(list(songs))
+        catalog.refresh_songs(_artist(audius_id, country))
+        self.answer()
+
+    def ids(self, *args, **kwargs):
+        response = self.call(*args, **kwargs)
+        self.assertEqual(response.status_code, 200, response.content)
+        return [song["id"] for song in response.json()["data"]]
+
+    def test_each_country_gets_only_its_own_songs_and_audius_is_not_called(self):
+        self.assertEqual(self.ids(), ["old-hit", "rock", "new"])
+        self.assertEqual(self.ids("tracks/latest"), ["new", "rock", "old-hit"])
+        self.country = "BD"
+        self.assertEqual(self.ids(), ["bd"])
+        self.audius.assert_not_called()
+
+    def test_genre_limit_and_offset_work_inside_the_country(self):
+        self.assertEqual(self.ids(query="genre=Pop"), ["old-hit", "new"])
+        self.assertEqual(self.ids(query="limit=1&offset=1"), ["rock"])
+        self.assertEqual(self.ids("tracks/latest", "genre=Pop&limit=1"), ["new"])
+        self.assertEqual(self.ids(query="time=week"), ["old-hit", "rock", "new"])
+        self.assertEqual(self.call(query="limit=0").status_code, 400)
+
+    def test_a_country_without_songs_is_an_empty_list_not_the_global_one(self):
+        self.country = "FR"
+        self.assertEqual(self.ids(), [])
+        self.assertEqual(self.ids(query="genre=Jazz"), [])
+        self.audius.assert_not_called()
+
+    def test_the_global_list_is_served_when_the_country_is_unknown_or_nothing_is_imported_yet(self):
+        self.country = ""
+        self.assertEqual(self.ids(), ["Zp6ZvE7"])
+        self.country = "PK"
+        VDM00138Artist.objects.all().delete()
+        self.assertEqual(self.ids("tracks/latest"), ["Zp6ZvE7"])
+        self.assertEqual(self.audius.call_count, 2)
+
+    def test_search_and_every_other_route_stay_global(self):
+        for path, query in (("tracks/search", "query=love"), ("search", "query=love"), ("tracks/trending/underground", ""),
+                            ("playlists/trending", ""), ("artists/top", "")):
+            self.assertEqual(self.ids(path, query), ["Zp6ZvE7"], path)
+        self.lookup.assert_not_called()
+
+    def test_with_the_switch_off_or_a_broken_table_the_global_list_is_served(self):
+        with override_settings(VDM00138_STORE_RESPONSES=False):
+            self.assertEqual(self.ids(), ["Zp6ZvE7"])
+        with patch.object(catalog.VDM00138Track.objects, "filter", side_effect=DatabaseError("x")):
+            self.assertEqual(self.ids(), ["Zp6ZvE7"])
+
+    def test_a_country_list_is_free_and_carries_no_wallet_or_signed_link(self):
+        with override_settings(VDM00138_DAILY_LIMIT=1):
+            for _ in range(3):
+                self.assertEqual(self.call().status_code, 200)
+        song = self.call().json()["data"][0]
+        self.assertNotIn("stream", song)
+        self.assertEqual(song["user"], {"id": "art1"})
+
+    def test_one_list_takes_one_query(self):
+        with self.assertNumQueries(1):
+            catalog.serve(audius.Query("tracks_trending"), "PK")
+
+
+@override_settings(**{**BASE_SETTINGS, "VDM00138_STORE_RESPONSES": True, "VDM00138_REFRESH_BATCH": 3})
+class CountryCatalogTests(_Mixin, TestCase):
+    def setUp(self):
+        super().setUp()
+        for target, name, value in ((catalog, "_locations", lambda: {"lahore, pakistan": "PK", "dhaka": "BD"}),
+                                    (audius, "FIXED_LIST", (("tracks_trending", ()),))):
+            patcher = patch.object(target, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def user(self, audius_id, location, **extra):
+        return {"id": audius_id, "handle": audius_id, "name": audius_id, "location": location, "track_count": 3, **extra}
+
+    def songs(self):
+        return set(VDM00138Track.objects.values_list("audius_id", flat=True))
+
+    def test_only_active_artists_with_songs_and_a_known_country_are_kept(self):
+        kept = catalog.save_artists([
+            self.user("a", " Lahore,  PAKISTAN "), self.user("b", "Dhaka"), self.user("c", "the moon"), self.user("d", None),
+            self.user("e", "Dhaka", track_count=0), self.user("f", "Dhaka", is_deactivated=True)])
+        self.assertEqual(kept, 2)
+        self.assertEqual(dict(VDM00138Artist.objects.values_list("audius_id", "country")), {"a": "PK", "b": "BD"})
+
+    def test_when_there_is_not_room_for_all_every_country_keeps_its_most_followed_artists(self):
+        users = [self.user(f"pk{n}", "Lahore, Pakistan", follower_count=100 + n) for n in range(5)]
+        users += [self.user("bd0", "Dhaka", follower_count=1)]
+        with override_settings(VDM00138_REFRESH_MAX_CALLS=3 + len(audius.FIXED_LIST)):
+            catalog.save_artists(users)
+        self.assertEqual(set(VDM00138Artist.objects.values_list("audius_id", flat=True)), {"bd0", "pk4", "pk3"})
+
+    def test_the_import_reads_every_list_once_survives_a_bad_page_and_can_be_repeated(self):
+        def answer(url, params, **kwargs):
+            if "genre" in url:
+                return _audius([self.user("b", "Dhaka"), "junk", {}])
+            return _audius(status=500) if ("offset", "100") in params else _audius([self.user("a", "Lahore, Pakistan")])
+
+        self.audius.side_effect = answer
+        with patch.object(catalog, "TOP_ARTISTS", 300), patch.object(catalog, "GENRE_ARTISTS", 100):
+            for _ in range(2):
+                out = StringIO()
+                call_command("import_vdm00138_artists", stdout=out)
+                self.assertIn("2 artists", out.getvalue())
+        self.assertEqual(VDM00138Artist.objects.count(), 2)
+        self.assertEqual(self.used(), (0, 2 * (3 + len(audius.MAIN_GENRES))))
+
+    def test_the_import_stops_when_the_budget_is_used_up_or_the_switch_is_off(self):
+        self.spend(refresh=495000)
+        with self.assertRaises(CommandError):
+            call_command("import_vdm00138_artists", stdout=StringIO())
+        with override_settings(VDM00138_STORE_RESPONSES=False), self.assertRaises(CommandError):
+            call_command("import_vdm00138_artists", stdout=StringIO())
+        self.audius.assert_not_called()
+
+    def test_songs_that_cannot_be_played_or_belong_to_others_are_not_kept(self):
+        self.answer([
+            _song("good"), _song("good"), _song("hidden", is_unlisted=True), _song("deleted", is_delete=True),
+            _song("paid", access={"stream": False}), _song("other", artist="someone"), _song("undated", released="soon"),
+            _song("created", released=None, created_at="2026-12-01T00:00:00"), "junk", {}])
+        catalog.refresh_songs(_artist())
+        self.assertEqual(self.songs(), {"good", "created"})
+
+    def test_a_refresh_updates_adds_and_removes_songs(self):
+        artist = _artist()
+        self.answer([_song("keep", plays=1), _song("gone")])
+        catalog.refresh_songs(artist)
+        self.answer([_song("keep", plays=8), _song("fresh")])
+        catalog.refresh_songs(artist)
+        self.assertEqual(self.songs(), {"keep", "fresh"})
+        self.assertEqual(VDM00138Track.objects.get(audius_id="keep").play_count, 8)
+
+    def test_the_weekly_run_takes_the_fixed_list_then_the_artists_then_the_other_answers(self):
+        audius.save(audius.Query("track", "asked"), {"id": "x"})
+        VDM00138SavedAnswer.objects.update(checked_at=timezone.now() - timedelta(days=30))
+        _artist("seen", checked_at=timezone.now() - timedelta(days=30))
+        _artist("never")
+        _artist("this-week", checked_at=timezone.now())
+        self.audius.reset_mock()
+        outcome, done = refresh.run_batch()
+        while outcome == refresh.MORE:
+            outcome, done = refresh.run_batch(done)
+        asked = [call.args[0].removeprefix(audius.BASE_URL) for call in self.audius.call_args_list]
+        self.assertEqual(asked, ["tracks/trending", "users/never/tracks", "users/seen/tracks", "tracks/asked"])
+        self.assertEqual((outcome, done), (refresh.DONE, 4))
+
+    def test_a_removed_artist_goes_with_the_songs_and_an_outage_keeps_them(self):
+        artist = _artist()
+        self.answer([_song("s")])
+        catalog.refresh_songs(artist)
+        refresh.run_batch()
+        VDM00138Artist.objects.update(checked_at=None)
+        self.answer(status=500)
+        self.assertEqual(refresh.run_batch()[0], refresh.UNAVAILABLE)
+        self.assertEqual(self.songs(), {"s"})
+        self.answer(status=404)
+        refresh.run_batch()
+        self.assertFalse(VDM00138Artist.objects.exists() or VDM00138Track.objects.exists())
+
+    def test_an_artist_whose_songs_cannot_be_saved_does_not_look_like_an_outage(self):
+        _artist()
+        self.answer([_song("s")])
+        with patch.object(refresh, "_due", side_effect=refresh._due_artists), \
+                patch.object(catalog.VDM00138Track.objects, "bulk_create", side_effect=DatabaseError("x")):
+            self.assertEqual(refresh.run_batch(), (refresh.MORE, 1))
+            self.assertEqual(refresh.run_batch(1), (refresh.DONE, 1))
+
+    def test_the_real_location_file_has_clean_keys_and_country_codes(self):
+        places = json.loads(catalog.LOCATIONS_FILE.read_text(encoding="utf-8"))
+        self.assertEqual({places[name] for name in ("pakistan", "bangladesh", "india")}, {"PK", "BD", "IN"})
+        for place, country in places.items():
+            self.assertEqual(place, catalog.same_place(place))
+            self.assertRegex(country, r"\A[A-Z]{2}\Z")
+
+
+# ─── Lyrics ───────────────────────────────────────────────────────────────────
+
+def _record(record_id, track="My Song", artist="Right", duration=200.0, synced="[00:01.00] la", plain="la", **extra):
+    return {"id": record_id, "trackName": track, "artistName": artist, "albumName": "A", "duration": duration,
+            "instrumental": False, "plainLyrics": plain, "syncedLyrics": synced, "lyricsfile": "not for the app", **extra}
+
+
+@override_settings(**BASE_SETTINGS)
+class LyricsTests(_Mixin, TestCase):
+    SONG = "track_name=My+Song&artist_name=Right&duration=200"
+
+    def lrclib(self, with_artist=(), title_only=(), status=200):
+        def answer(url, params, **kwargs):
+            records = with_artist if "artist_name" in params else title_only
+            return _audius(status=status, raw=json.dumps(list(records)).encode())
+        self.audius.side_effect = answer
+
+    def found(self, query=SONG):
+        response = self.call("lyrics", query)
+        self.assertEqual(response.status_code, 200, response.content)
+        return response.json()["data"]["id"]
+
+    def test_name_artist_and_time_win_with_one_search(self):
+        self.lrclib([_record(1, duration=260), _record(2, duration=202), _record(3, artist="Wrong")])
+        self.assertEqual(self.found(), 2)
+        self.assertEqual(self.audius.call_count, 1)
+
+    def test_then_name_and_time_then_the_name_alone(self):
+        self.lrclib([_record(1, duration=260)], [_record(2, artist="Wrong", duration=300), _record(3, artist="Wrong", duration=203)])
+        self.assertEqual(self.found(), 3)
+        self.lrclib([], [_record(4, track="My Song 2"), _record(5, artist="Wrong", duration=300)])
+        self.assertEqual(self.found(), 5)
+        self.assertEqual(self.audius.call_count, 4)
+
+    def test_the_time_may_differ_by_three_seconds_and_no_more(self):
+        self.lrclib([], [_record(1, artist="A", duration=203.01), _record(2, artist="B", duration=203, synced=None)])
+        self.assertEqual(self.found(), 2)
+
+    def test_inside_the_name_rule_the_right_artist_is_preferred(self):
+        self.lrclib([_record(1, duration=400)], [_record(2, artist="Wrong", duration=210)])
+        self.assertEqual(self.found(), 1)
+
+    def test_case_punctuation_and_scripts_are_compared_correctly(self):
+        self.lrclib([_record(1, track="MY  song!", artist="right")])
+        self.assertEqual(self.found(), 1)
+        self.lrclib([], [_record(1, track="\u0915\u093f"), _record(2, track="\u0915\u0940")])     # differ only in the vowel sign
+        self.assertEqual(self.found("track_name=%E0%A4%95%E0%A5%80"), 2)
+
+    def test_records_without_lyrics_are_skipped_and_timed_lyrics_are_preferred(self):
+        self.lrclib([_record(1, synced=None, plain=None), _record(2, synced=None), _record(3, duration=201)])
+        self.assertEqual(self.found(), 3)
+        self.lrclib([_record(4, synced=None, plain=None, instrumental=True)])
+        self.assertEqual(self.found(), 4)
+
+    def test_the_answer_has_our_fields_only_and_no_match_is_404(self):
+        self.lrclib([_record(1)])
+        self.assertEqual(set(self.call("lyrics", self.SONG).json()["data"]), set(lyrics.FIELDS))
+        self.lrclib([_record(1, track="Another")], ["junk", {}])
+        response = self.call("lyrics", self.SONG)
+        self.assertEqual((response.status_code, _err(response)["type"]), (404, "not_found"))
+
+    def test_the_song_name_alone_is_enough_and_bad_values_never_reach_lrclib(self):
+        self.lrclib(title_only=[_record(1)])
+        self.assertEqual(self.found("track_name=My+Song"), 1)
+        self.audius.reset_mock()
+        for query in ("", "track_name=", "track_name=%20", "track_name=a%00b", "track_name=%FF", "track_name=a&track_name=b",
+                      "track_name=a&x=1", "track_name=a&duration=0", "track_name=a&duration=3601", "track_name=a&duration=nan",
+                      "track_name=a&duration=-5", "track_name=a&duration=1e3", "track_name=a&duration=%D9%A3"):
+            self.assertEqual(self.call("lyrics", query).status_code, 400, query)
+        self.audius.assert_not_called()
+
+    def test_failures_are_mapped_and_audius_is_neither_charged_nor_paused(self):
+        for status, expected in ((500, 502), (429, 503), (302, 502)):
+            self.lrclib(status=status)
+            self.assertEqual(self.call("lyrics", self.SONG).status_code, expected)
+        self.audius.side_effect = requests.Timeout("https://lrclib.net/secret")
+        response = self.call("lyrics", self.SONG)
+        self.assertEqual(response.status_code, 504)
+        self.assertNotIn(b"lrclib", response.content)
+        for raw in (b"<html>", b'{"a": 1}'):
+            self.audius.side_effect = lambda *a, **k: _audius(raw=raw)
+            self.assertEqual(self.call("lyrics", self.SONG).status_code, 502)
+        self.assertFalse(budget.paused())
+        self.assertEqual(self.used(), (0, 0))
+
+    def test_the_audius_key_is_not_sent_and_both_searches_share_one_time_limit(self):
+        clock = [1000.0]
+
+        def slow(url, headers, timeout, **kwargs):
+            self.assertEqual(url, lyrics.SEARCH_URL)
+            self.assertNotIn("Authorization", headers)
+            waited.append(timeout[1])
+            clock[0] += 10
+            return _audius(raw=b"[]")
+
+        waited = []
+        self.audius.side_effect = slow
+        with patch("vdm00138.vdm00138_lyrics.time.monotonic", side_effect=lambda: clock[0]):
+            self.assertRaises(audius.UpstreamRejected, lyrics.find, "My Song", "Right", 200)
+        self.assertEqual(waited, [15, 5])
+
+    def test_it_needs_the_bearer_and_respects_the_minute_limit(self):
+        self.assertEqual(self.client.get("/ai/138/lyrics?" + self.SONG).status_code, 401)
+        self.lrclib([_record(1)])
+        with override_settings(VDM00138_PER_MINUTE_LIMIT=1):
+            self.assertEqual([self.call("lyrics", self.SONG).status_code for _ in range(2)], [200, 429])
+
+
 class SwaggerTests(TestCase):
     def test_every_route_is_documented_under_the_project_tag(self):
         paths = SchemaGenerator().get_schema(request=None, public=True)["paths"]
-        expected = {"/ai/138/attest"} | {"/ai/138/" + route.replace("<str:target>", "{target}") for route, _ in ROUTES}
+        expected = {"/ai/138/attest", "/ai/138/lyrics"} | {"/ai/138/" + route.replace("<str:target>", "{target}") for route, _ in ROUTES}
         documented = {p for p, item in paths.items() if p.startswith("/ai/138/")}
         self.assertEqual(documented, expected)
         for p in expected:

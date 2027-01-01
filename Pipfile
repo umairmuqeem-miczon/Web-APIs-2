@@ -30,6 +30,7 @@ pillow = "*"
 redis = "*"
 mutagen = "*"
 celery = "*"
+geoip2 = "*"
 
 [dev-packages]
 pytest = "*"
