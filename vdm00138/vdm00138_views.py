@@ -3,7 +3,9 @@ VDM00138 (Video Downloader App - Mesh, Android): Audius music through our server
 
     POST /ai/138/attest          bootstrap: Play Integrity -> bearer token (vdm00138_attest_views.py)
     GET  /ai/138/<music path>    one route per entry of ROUTES; the resource, its parameters and Audius path are declared in
-                                 vdm00138_audius.RESOURCES
+                                 vdm00138_audius.RESOURCES. Trending and latest tracks are those of the user's own country
+                                 (vdm00138_geo.py, vdm00138_catalog.py)
+    GET  /ai/138/lyrics          lyrics of one song from LRCLIB (vdm00138_lyrics.py)
 
 Every music route needs the bearer token and a per-request signature (vdm00138_auth.py) and answers
 {"data": <Audius `data`>, "as_of": <UTC time of the data>, "stale": <bool>}. Errors use our common shape
@@ -19,6 +21,9 @@ from drf_spectacular.utils import OpenApiExample, OpenApiParameter, OpenApiRespo
 from rest_framework.views import APIView
 
 from . import vdm00138_audius as audius
+from . import vdm00138_catalog as catalog
+from . import vdm00138_geo as geo
+from . import vdm00138_lyrics as lyrics
 from .vdm00138_attest_views import SWAGGER_TAG, VDM00138AttestView
 from .vdm00138_auth import (
     InstallMeter, VDM00138AuthError, VDM00138BearerAuthMixin, VDM00138JsonErrorsMixin, VDM00138RateLimited,
@@ -81,14 +86,16 @@ class VDM00138UnknownRouteView(APIView):
         return backend_error(404, "unknown_route", "This endpoint does not exist.", 404)
 
 
-class VDM00138MusicView(VDM00138BearerAuthMixin, VDM00138JsonErrorsMixin, APIView):
-    """Bearer + signature first, then the per-minute limit, then the route's own validation."""
+class VDM00138ApiView(VDM00138BearerAuthMixin, VDM00138JsonErrorsMixin, APIView):
+    """Bearer + signature first, then the per-minute limit, then the route's own validation. Every error of Audius or LRCLIB
+    answers in our JSON shape."""
 
-    resource = None
+    def result(self, request, target):
+        raise NotImplementedError
 
     def get(self, request, target=""):
         check_minute_limit(request)
-        result = audius.serve(audius.parse(self.resource, target, request.query_params), InstallMeter(request))
+        result = self.result(request, target)
         return JsonResponse({"data": result.data, "as_of": result.as_of, "stale": result.stale})
 
     def handle_exception(self, exc):
@@ -104,12 +111,21 @@ class VDM00138MusicView(VDM00138BearerAuthMixin, VDM00138JsonErrorsMixin, APIVie
             status, message = _REFUSALS[exc.kind]
             return backend_error(status, exc.kind, message, status)
         if isinstance(exc, audius.UpstreamError):
-            logger.warning("vdm00138 audius error: %s", exc)  # our own text only, never Audius's
+            logger.warning("vdm00138 upstream error: %s", exc)  # our own text only, never the provider's
             status = 504 if exc.timeout else 503 if exc.budget_used else 502
             response = backend_error(status, "upstream_unavailable", "Music data is temporarily unavailable.", status)
             response["Retry-After"] = str(exc.retry_after)
             return response
         return super().handle_exception(exc)
+
+
+class VDM00138MusicView(VDM00138ApiView):
+    resource = None
+
+    def result(self, request, target):
+        query = audius.parse(self.resource, target, request.query_params)
+        country = geo.country_of(request) if query.name in catalog.COUNTRY_LISTS else ""
+        return catalog.serve(query, country) or audius.serve(query, InstallMeter(request))
 
 
 # ─── Swagger ────────────────────────────────────────────────────────────────
@@ -165,6 +181,11 @@ _LINKS_NOTE = (
     "`stream`, `download` and `preview` links are present only in a live answer: when `stream` is missing, call "
     "`/ai/138/tracks/{id}/stream`."
 )
+_COUNTRY_NOTE = (
+    " The list holds only songs of artists from the user's own country, which the server finds from the IP address: nothing to "
+    "send. It can be short or empty. When the country is unknown, the global Audius list is returned. For a country list "
+    "trending means most played, and `time` has no effect. `stale: true` means the songs missed their weekly refresh."
+)
 _STREAM_NOTE = "`data` is a short-lived signed link to the audio. Never store it. This answer is never a saved copy."
 _SAMPLES = {
     "track_stream": "https://<audius node>/tracks/cidstream/<cid>?signature=<signature>",
@@ -194,7 +215,8 @@ def _music_view(name):
     class MusicView(VDM00138MusicView):
         @extend_schema(
             tags=[SWAGGER_TAG], operation_id=f"vdm00138_{name}", summary=resource.summary,
-            description=_DESCRIPTION + (_STREAM_NOTE if name == "track_stream" else _LINKS_NOTE),
+            description=_DESCRIPTION + (_STREAM_NOTE if name == "track_stream" else _LINKS_NOTE)
+            + (_COUNTRY_NOTE if name in catalog.COUNTRY_LISTS else ""),
             parameters=_parameters(name), responses=_RESPONSES,
             examples=[OpenApiExample("Success", response_only=True, status_codes=["200"], value=sample), *_ERROR_EXAMPLES],
         )
@@ -205,7 +227,45 @@ def _music_view(name):
     return MusicView
 
 
+_LYRICS_SAMPLE = {
+    "id": 1, "trackName": "Song", "artistName": "Artist", "albumName": "Album", "duration": 215.0, "instrumental": False,
+    "plainLyrics": "...", "syncedLyrics": "[00:12.40] ...",
+}
+
+
+class VDM00138LyricsView(VDM00138ApiView):
+    def result(self, request, target):
+        return lyrics.serve(*lyrics.parse(request.query_params))
+
+    @extend_schema(
+        tags=[SWAGGER_TAG], operation_id="vdm00138_lyrics", summary="Lyrics of a song",
+        description=(
+            "Lyrics from LRCLIB for one song. The record is chosen by the first rule that matches: song name + artist + time, "
+            "then song name + time, then song name only. Times match within 3 seconds. `syncedLyrics` (LRC format) and "
+            "`plainLyrics` can be null; an instrumental song has `instrumental: true`. 404 when no song has this name. "
+            "`stale: true` means LRCLIB could not be asked and this is our older saved copy. Does not count against the daily limit."
+        ),
+        parameters=[
+            OpenApiParameter("track_name", str, OpenApiParameter.QUERY, required=True, description="Song name (Audius `title`)."),
+            OpenApiParameter("artist_name", str, OpenApiParameter.QUERY, description="Artist name (Audius `user.name`)."),
+            OpenApiParameter("duration", float, OpenApiParameter.QUERY, description="Length in seconds, 1 to 3600 (Audius `duration`)."),
+            *_AUTH_PARAMETERS,
+        ],
+        responses=_RESPONSES,
+        examples=[
+            OpenApiExample("Success", response_only=True, status_codes=["200"],
+                           value={"data": _LYRICS_SAMPLE, "as_of": "2027-01-01T10:00:00Z", "stale": False}),
+            *_ERROR_EXAMPLES,
+        ],
+    )
+    def get(self, request, target=""):
+        return super().get(request, target)
+
+
 urlpatterns = [path("ai/138/attest", VDM00138AttestView.as_view(), name="vdm00138-attest")] + [
     path(f"ai/138/{route}", _music_view(name).as_view(), name=f"vdm00138-{name.replace('_', '-')}")
     for route, name in ROUTES
-] + [path("ai/138/<path:rest>", VDM00138UnknownRouteView.as_view(), name="vdm00138-unknown")]
+] + [
+    path("ai/138/lyrics", VDM00138LyricsView.as_view(), name="vdm00138-lyrics"),
+    path("ai/138/<path:rest>", VDM00138UnknownRouteView.as_view(), name="vdm00138-unknown"),
+]

@@ -4,11 +4,12 @@ Audius).
 
   * Only the public music reads in RESOURCES can be asked for, every parameter is validated, and a user id is never
     passed on: no writes, no personal data. Wallet and balance fields are removed from every answer.
-  * Saved copy (VDM00138_STORE_RESPONSES, default OFF: Audius's API terms allow only session caching, so it is switched on
-    once Audius has agreed in writing):
+  * Saved copy (VDM00138_STORE_RESPONSES, ON by the project owner's decision of 2026-12-31; Audius's API terms allow only
+    session caching unless Audius agrees in writing):
       ON   each answer is kept in VDM00138SavedAnswer. It is served as is for VDM00138_FRESH_SECONDS; after that Audius is
            asked again. When Audius cannot be asked (budget used up, 429, outage) the saved answer is served with
-           `stale: true`. Identical requests arriving together make ONE Audius call.
+           `stale: true`. Identical requests arriving together make ONE Audius call. The table is kept at about
+           MAX_SAVED_ROWS: the answers nobody asked for the longest make room, and the weekly run drops those of KEEP_DAYS.
       OFF  nothing is kept; every request goes to Audius, and "unavailable" is the answer when that is not possible.
   * Signed media links (`stream`, `download`, `preview`) are never saved: a live answer has them, a saved one does not, and
     the app then asks /tracks/<id>/stream.
@@ -32,7 +33,8 @@ from django.core.cache import cache
 from django.db import DatabaseError, IntegrityError
 from django.db.models import F
 from django.utils import timezone
-from urllib3.exceptions import ReadTimeoutError
+from urllib3.exceptions import HTTPError, ReadTimeoutError
+from urllib3.util import Timeout
 
 from backend_secrets.conf import cfg
 
@@ -50,6 +52,9 @@ MAX_LIMIT = 100                             # Audius's own page limit
 MAX_BODY_BYTES = 8 * 1024 * 1024            # TI00319 MAX_BODY_BYTES
 MAX_SAVED_BYTES = 2 * 1024 * 1024           # TI00319 HISTORY_MAX_PAYLOAD_BYTES
 MAX_SAVED_ROWS = 100000                     # TI00319 HISTORY_MAX_ROWS
+KEEP_DAYS = budget.WINDOW_DAYS              # an answer neither asked for nor refreshed for so long is dropped
+DROP_ROWS = 1000                            # rows deleted at a time: short enough for a request and for the 8 s statement limit
+COUNT_SECONDS = 300                         # how long the row count is reused; the table can grow past the maximum by that much
 
 # TI00319: how long a refusal is remembered, a waiter waits before taking the stale copy, and a failure is shared.
 NEGATIVE_TTL = {"not_found": 300, "invalid_request": 60, "not_streamable": 60}
@@ -88,6 +93,7 @@ class Resource:
     savable: bool = True
 
 
+LYRICS = "lyrics"              # saved in the same table by vdm00138_lyrics.py; not an Audius resource, so never refreshed
 _PAGE = ("limit", "offset")
 _SEARCH = ("query", *_PAGE, "genre", "sort_method")
 
@@ -261,15 +267,39 @@ def _upstream_params(query):
     return pairs
 
 
-def _read_body(response, deadline):
+def _read_body(response, deadline, service):
+    """The body, or an UpstreamError at `deadline`. read1() returns whatever has arrived, so a server that sends a few bytes at
+    a time cannot hold the request (iter_content() would wait for a full chunk), and no single wait is longer than what is left."""
     body = bytearray()
-    for chunk in response.iter_content(chunk_size=256 * 1024):
-        body.extend(chunk)
+    while True:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise UpstreamError(f"{service} answered too slowly", timeout=True)
+        sock = getattr(response.raw.connection, "sock", None)   # None when the server closes the connection after the answer
+        if sock is not None:
+            sock.settimeout(left)
+        piece = response.raw.read1(64 * 1024, decode_content=True)
+        if not piece:
+            return bytes(body)
+        body.extend(piece)
         if len(body) > MAX_BODY_BYTES:
-            raise UpstreamError("Audius answer is too large")
-        if time.monotonic() > deadline:
-            raise UpstreamError("Audius answered too slowly", timeout=True)
-    return bytes(body)
+            raise UpstreamError(f"{service} answer is too large")
+
+
+def http_get(url, params, headers, seconds, service="Audius"):
+    """One GET bounded in size and in time -> (status, headers, body). `seconds` is the limit of the whole call: connecting,
+    waiting and reading share it. Every network failure is an UpstreamError without the URL."""
+    deadline = time.monotonic() + seconds
+    try:
+        with requests.get(
+            url, params=params, headers=headers, timeout=Timeout(total=seconds, connect=CONNECT_TIMEOUT), stream=True,
+            allow_redirects=False,
+        ) as response:
+            return response.status_code, response.headers, _read_body(response, deadline, service)
+    except (requests.Timeout, ReadTimeoutError):
+        raise UpstreamError(f"{service} timed out", timeout=True)
+    except (requests.RequestException, HTTPError) as exc:       # HTTPError: urllib3's own, while the body is read
+        raise UpstreamError(f"{service} unreachable ({type(exc).__name__})")
 
 
 def _raise_for_status(status, headers, name):
@@ -312,21 +342,11 @@ def _call(query):
     api_key = _api_key()
     if not api_key:
         raise UpstreamError("VDM00138_AUDIUS_API_KEY is not configured")
-    read_timeout = _int_setting("VDM00138_PROXY_TIMEOUT_SECONDS", 15)
-    try:
-        with requests.get(
-            BASE_URL + query.resource.path.format(target=query.target), params=_upstream_params(query),
-            headers={"Authorization": f"Bearer {api_key}", "Accept": "application/json"},
-            timeout=(CONNECT_TIMEOUT, read_timeout), stream=True, allow_redirects=False,
-        ) as response:
-            body = _read_body(response, time.monotonic() + read_timeout)
-            status, headers = response.status_code, response.headers
-    except requests.Timeout:
-        raise UpstreamError("Audius timed out", timeout=True)
-    except requests.RequestException as exc:
-        # A read timeout in the middle of the body arrives as a ConnectionError that wraps it.
-        timed_out = bool(exc.args) and isinstance(exc.args[0], ReadTimeoutError)
-        raise UpstreamError(f"Audius unreachable ({type(exc).__name__})", timeout=timed_out)
+    status, headers, body = http_get(
+        BASE_URL + query.resource.path.format(target=query.target), _upstream_params(query),
+        {"Authorization": f"Bearer {api_key}", "Accept": "application/json"},
+        _int_setting("VDM00138_PROXY_TIMEOUT_SECONDS", 15),
+    )
     _raise_for_status(status, headers, query.name)
     if "X-RateLimit-Limit-Month" not in headers and cache.add(CACHE_PREFIX + "key-warning", 1, timeout=3600):
         logger.warning("vdm00138: Audius did not recognise VDM00138_AUDIUS_API_KEY (no monthly limit in its answer)")
@@ -371,40 +391,62 @@ def clean(value, drop_links=False):
     }
 
 
-def _iso(moment):
+def iso(moment):
     return moment.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _saved(query, fresh_only=False):
-    """The saved answer as a Result (stale unless `fresh_only`), or None (also when the database is unavailable)."""
+def _saved(query, fresh_seconds=None):
+    """The saved answer as a Result, or None (also when the database is unavailable). With `fresh_seconds` only an answer
+    younger than that; without it any age, marked stale."""
     try:
         rows = VDM00138SavedAnswer.objects.filter(cache_key=query.key, fetched_at__isnull=False)
-        if fresh_only:
-            fresh_for = timedelta(seconds=_int_setting("VDM00138_FRESH_SECONDS", 3600))
-            rows = rows.filter(fetched_at__gt=timezone.now() - fresh_for)
+        if fresh_seconds is not None:
+            rows = rows.filter(fetched_at__gt=timezone.now() - timedelta(seconds=fresh_seconds))
         row = rows.values_list("payload", "fetched_at").first()
     except DatabaseError:
         logger.exception("vdm00138: could not read a saved answer")
         return None
-    return Result(row[0], _iso(row[1]), not fresh_only) if row else None
+    return Result(row[0], iso(row[1]), fresh_seconds is None) if row else None
+
+
+def drop_oldest(before=None):
+    """Delete up to DROP_ROWS saved answers, the longest unchecked first (only those older than `before`, when given) and
+    never the fixed list. Returns how many."""
+    rows = VDM00138SavedAnswer.objects.filter(pinned=False)
+    if before:
+        rows = rows.filter(checked_at__lt=before)
+    oldest = list(rows.order_by("checked_at").values_list("id", flat=True)[:DROP_ROWS])
+    return VDM00138SavedAnswer.objects.filter(id__in=oldest).delete()[0] if oldest else 0
+
+
+def _make_room():
+    """Keep the table under MAX_SAVED_ROWS. The count is reused for COUNT_SECONDS, and one caller at a time deletes."""
+    count_key = CACHE_PREFIX + "rows"
+    rows = cache.get(count_key)
+    if rows is None:
+        rows = VDM00138SavedAnswer.objects.count()
+        cache.set(count_key, rows, timeout=COUNT_SECONDS)
+    if rows >= MAX_SAVED_ROWS and cache.add(CACHE_PREFIX + "rows-lock", 1, timeout=30):
+        try:
+            logger.info("vdm00138: the saved-answers table is full, dropped %s old answers", drop_oldest())
+        finally:
+            cache.delete(count_key)
+            cache.delete(CACHE_PREFIX + "rows-lock")
 
 
 def save(query, data, asked=1):
     """Keep one answer (`asked` = user requests it stands for, 0 for the refresh job). Bounded in size and in rows;
-    a failure is logged and never reaches the user."""
+    a failure is logged and never reaches the user. Returns whether there is a saved copy now."""
     payload = clean(data, drop_links=True)
     if len(json.dumps(payload)) > MAX_SAVED_BYTES:
         logger.warning("vdm00138: answer too large to save (%s)", query.name)
-        return
+        return False
     now = timezone.now()
     fields = {"payload": payload, "fetched_at": now, "checked_at": now}
     try:
         if VDM00138SavedAnswer.objects.filter(cache_key=query.key).update(hits=F("hits") + asked, **fields):
-            return
-        last = VDM00138SavedAnswer.objects.order_by("-id").values_list("id", flat=True).first() or 0
-        if last >= MAX_SAVED_ROWS:
-            logger.warning("vdm00138: the saved-answers table is full, not saving")
-            return
+            return True
+        _make_room()
         VDM00138SavedAnswer.objects.create(
             cache_key=query.key, resource=query.name, target=query.target, params=[list(p) for p in query.params],
             hits=asked, **fields)
@@ -412,6 +454,8 @@ def save(query, data, asked=1):
         logger.info("vdm00138: another request saved the same answer first")
     except DatabaseError:
         logger.exception("vdm00138: could not save an answer")
+        return False
+    return True
 
 
 # ─── refusals and single-flight ─────────────────────────────────────────────
@@ -422,22 +466,23 @@ def _raise_known_refusal(query):
         raise UpstreamRejected(kind)
 
 
-def _fetch_for_user(query, meter):
+def _ask(query, ask):
     try:
-        return fetch(query, meter=meter)
+        return ask()
     except UpstreamRejected as exc:
         cache.set(CACHE_PREFIX + "refused:" + query.key, exc.kind, timeout=NEGATIVE_TTL[exc.kind])
         raise
 
 
-def _live(query, meter):
-    return Result(clean(_fetch_for_user(query, meter)), _iso(timezone.now()), False)
+def _live(query, ask):
+    return Result(clean(_ask(query, ask)), iso(timezone.now()), False)
 
 
-def _live_and_save(query, meter):
-    data = _fetch_for_user(query, meter)
-    save(query, data)
-    return Result(clean(data), _iso(timezone.now()), False)
+def _live_and_save(query, ask):
+    data = _ask(query, ask)
+    if not save(query, data):       # tell the waiters: no saved copy will come
+        cache.set(CACHE_PREFIX + "unsaved:" + query.key, 1, timeout=FAILURE_SECONDS)
+    return Result(clean(data), iso(timezone.now()), False)
 
 
 def _raise_shared_failure(query):
@@ -452,29 +497,32 @@ def _share_failure(query, exc):
     }, timeout=FAILURE_SECONDS)
 
 
-def _single_flight(query, meter):
-    """One caller asks Audius; identical callers arriving together wait for its saved answer.
+def _single_flight(query, ask, fresh_seconds):
+    """One caller asks the provider; identical callers arriving together wait for its saved answer.
 
     A waiter takes the stale copy after FALLBACK_GRACE_SECONDS when there is one, gets the owner's failure or refusal when
-    there is one, and never starts a call of its own while the owner is still running."""
+    there is one, and never starts a call of its own while the owner is still running. When the answer could not be saved the
+    waiters stop queueing and ask at the same time, each inside its own limits."""
     lock = CACHE_PREFIX + "lock:" + query.key
-    lock_seconds = CONNECT_TIMEOUT + 2 * _int_setting("VDM00138_PROXY_TIMEOUT_SECONDS", 15) + 10
+    lock_seconds = _int_setting("VDM00138_PROXY_TIMEOUT_SECONDS", 15) + 10      # one whole call, the wait for a slot, saving
     started = time.monotonic()
     while True:
         if cache.add(lock, 1, timeout=lock_seconds):
             try:
-                return _saved(query, fresh_only=True) or _live_and_save(query, meter)
+                return _saved(query, fresh_seconds) or _live_and_save(query, ask)
             except UpstreamError as exc:
                 _share_failure(query, exc)
                 raise
             finally:
                 cache.delete(lock)
         time.sleep(0.1)
-        found = _saved(query, fresh_only=True)
+        found = _saved(query, fresh_seconds)
         if found:
             return found
         _raise_known_refusal(query)
         _raise_shared_failure(query)
+        if cache.get(CACHE_PREFIX + "unsaved:" + query.key):
+            return _live(query, ask)
         waited = time.monotonic() - started
         if waited >= FALLBACK_GRACE_SECONDS:
             stale = _saved(query)
@@ -485,15 +533,21 @@ def _single_flight(query, meter):
 
 
 def serve(query, meter):
-    """Answer one app request: fresh saved copy, else Audius, else the last saved copy marked stale."""
+    """Answer one app request for Audius data."""
+    return answer(query, lambda: fetch(query, meter=meter), _int_setting("VDM00138_FRESH_SECONDS", 3600),
+                  savable=query.resource.savable)
+
+
+def answer(query, ask, fresh_seconds, savable=True):
+    """Fresh saved copy, else the provider (`ask`), else the last saved copy marked stale."""
     _raise_known_refusal(query)
-    if not (storage_enabled() and query.resource.savable):
-        return _live(query, meter)
-    fresh = _saved(query, fresh_only=True)
+    if not (storage_enabled() and savable):
+        return _live(query, ask)
+    fresh = _saved(query, fresh_seconds)
     if fresh:
         return fresh
     try:
-        return _single_flight(query, meter)
+        return _single_flight(query, ask, fresh_seconds)
     except UpstreamError as exc:
         stale = _saved(query)
         if stale is None:

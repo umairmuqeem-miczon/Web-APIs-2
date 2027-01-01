@@ -107,7 +107,21 @@ serves) then uvicorn; `celery_worker` + `celery_beat` attach to `redis-buffers`.
 psql "postgresql://postgres:<pw>@127.0.0.1:5433/postgres" -v app_role=webapis2_app -f deploy/sql/00-request-timeouts.sql
 ```
 
-### 7. Verify
+### 7. Country lists (VDM00138)
+Without these steps every user gets the global trending and latest lists.
+```bash
+# 1. Download GeoLite2-Country.mmdb from your MaxMind account and put it beside the Play Integrity JSON.
+#    Never commit it (license). To update it, write a new file and rename it over the old one: no restart needed.
+cp GeoLite2-Country.mmdb /etc/webapis2-secrets/
+# 2. In .env:  VDM00138_GEOIP_DB_PATH=/run/secrets-sa/GeoLite2-Country.mmdb     then restart django
+docker compose -f deploy/docker-compose.prod.yml up -d --force-recreate django
+# 3. Import the artists (once, about 770 Audius calls), then fetch their songs (up to about 9,000 calls, 30 minutes or more)
+docker compose -f deploy/docker-compose.prod.yml exec django python3 manage.py import_vdm00138_artists
+docker compose -f deploy/docker-compose.prod.yml exec django python3 manage.py refresh_vdm00138_answers
+```
+Until the songs of a country are there, its users get the global list. The weekly Celery run keeps them current.
+
+### 8. Verify
 ```bash
 curl -fsS https://songs.appjiant.com/api/health/            # 200
 curl -s  -o /dev/null -w '%{http_code}\n' https://songs.appjiant.com/ai/138/tracks/trending   # 444 (no app UA)

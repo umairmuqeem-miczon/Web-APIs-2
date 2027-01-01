@@ -138,6 +138,52 @@ class VDM00138SavedAnswer(models.Model):
         return f"{self.resource} {self.target}".strip()
 
 
+class VDM00138Artist(models.Model):
+    """VDM00138: an Audius artist whose country we know, so that users see the music of their own country first
+    (vdm00138_catalog.py). Added once by `import_vdm00138_artists`; the songs are kept current by the weekly refresh."""
+
+    audius_id = models.CharField(max_length=50, unique=True)
+    handle = models.TextField(blank=True)
+    name = models.TextField(blank=True)
+    location = models.TextField(blank=True)                 # as the artist typed it on Audius
+    country = models.CharField(max_length=2, db_index=True)  # ISO 3166-1 alpha-2, uppercase
+    checked_at = models.DateTimeField(null=True, db_index=True)     # last time the songs were asked from Audius
+
+    class Meta:
+        db_table = "vdm00138_artist"
+        verbose_name = "Video Downloader App - Mesh artist"
+        verbose_name_plural = "Video Downloader App - Mesh artists"
+
+    def __str__(self):
+        return f"{self.name} ({self.country})"
+
+
+class VDM00138Track(models.Model):
+    """VDM00138: one playable song of a VDM00138Artist. `country` repeats the artist's, so that one index serves the
+    filter and the order of a country list."""
+
+    audius_id = models.CharField(max_length=50, unique=True)
+    artist = models.ForeignKey(VDM00138Artist, on_delete=models.CASCADE, related_name="tracks")
+    country = models.CharField(max_length=2)
+    genre = models.TextField(blank=True)
+    play_count = models.BigIntegerField(default=0)
+    released_at = models.DateTimeField()
+    payload = models.JSONField()                            # Audius's track without wallets and media links
+    checked_at = models.DateTimeField()
+
+    class Meta:
+        db_table = "vdm00138_track"
+        indexes = [
+            models.Index(fields=["country", "-play_count"], name="vdm00138_country_plays"),
+            models.Index(fields=["country", "-released_at"], name="vdm00138_country_new"),
+            models.Index(fields=["country", "genre", "-play_count"], name="vdm00138_genre_plays"),
+            models.Index(fields=["country", "genre", "-released_at"], name="vdm00138_genre_new"),
+        ]
+
+    def __str__(self):
+        return f"{self.audius_id} ({self.country})"
+
+
 class VDM00138DailyCalls(models.Model):
     """VDM00138: Audius calls made per UTC day. Audius limits a rolling 30-day window, so the days are added up
     (vdm00138_budget.py)."""
